@@ -23,6 +23,16 @@
 - **No.02 ShotDeck** — 틸 & 오렌지, 창가의 실루엣
 - **No.03 YouTube** — 35mm 로우 앵글 시네마틱 스터디 (임베드 플레이어 포함)
 
+### 설치 없이 웹에서 바로 실행 (GitHub Codespaces)
+1. https://codespaces.new/heymybiz/refpod 접속 → **Create codespace** 클릭
+2. 컨테이너가 준비되면 `npm install` 후 서버가 자동 실행되고, 포트 `4310` 미리보기(RefPod 화면)가 열립니다. (안 열리면 터미널에서 `npm start` 후 PORTS 탭의 4310을 Open)
+3. Codespaces에서는 **무료 수동 모드**, **Grok 디바이스 코드 로그인**, **API 키 연결**이 바로 동작합니다.
+   - OpenAI 브라우저 로그인(로컬 콜백 `localhost:1455`)과 Gemini Antigravity CLI 브리지는 로컬 PC 전용이라 Codespaces에서는 API 키 또는 무료 수동 모드를 사용하세요.
+   - Codespaces의 데이터(`data/`)는 해당 Codespace를 삭제하면 함께 사라집니다. 중요한 데이터는 ZIP 백업으로 내려받으세요.
+   - 무료 사용량(개인 계정 월 120 core-hours)이 있으니 오래 켜 두지 않는 것을 권장합니다.
+
+> GitHub Pages 같은 정적 호스팅에서는 RefPod을 실행할 수 없습니다. (Node 서버·SQLite·로컬 미디어·OAuth 콜백이 필요)
+
 ---
 
 ## 2. 주요 기능 한눈에 보기

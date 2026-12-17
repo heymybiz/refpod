@@ -1,0 +1,24 @@
+{
+  "name": "RefPod",
+  "image": "mcr.microsoft.com/devcontainers/javascript-node:22",
+  "postCreateCommand": "npm install",
+  "postAttachCommand": "NO_OPEN=1 npm start",
+  "forwardPorts": [4310, 1455],
+  "portsAttributes": {
+    "4310": {
+      "label": "RefPod Web",
+      "onAutoForward": "openPreview"
+    },
+    "1455": {
+      "label": "OpenAI OAuth Callback (local PC only)",
+      "onAutoForward": "silent"
+    }
+  },
+  "customizations": {
+    "vscode": {
+      "settings": {
+        "terminal.integrated.defaultProfile.linux": "bash"
+      }
+    }
+  }
+}
