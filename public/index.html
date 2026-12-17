@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>레프팟 RefPod — 나만의 레퍼런스 지갑</title>
+  <meta name="description" content="영상·이미지·SNS 레퍼런스를 한곳에 모으고 AI 6축 분석과 프롬프트 추출까지 처리하는 개인용 레퍼런스 지갑">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
+  <link rel="stylesheet" href="/css/app.css">
+</head>
+<body>
+  <!-- SVG icon sprite -->
+  <svg width="0" height="0" style="position:absolute;overflow:hidden" aria-hidden="true" focusable="false">
+    <defs>
+      <symbol id="i-logo" viewBox="0 0 32 32">
+        <rect x="5" y="9" width="20" height="16" rx="5" fill="none" stroke="currentColor" stroke-width="2.2"/>
+        <path d="M9.5 9V7.5A2.5 2.5 0 0 1 12 5h12.5A2.5 2.5 0 0 1 27 7.5V20a2.5 2.5 0 0 1-2.5 2.5H25" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+        <path d="M20.5 15.5h4.5v3.5h-4.5a1.75 1.75 0 0 1 0-3.5z" fill="currentColor"/>
+      </symbol>
+      <symbol id="i-sparkles" viewBox="0 0 24 24"><path d="M12 3l1.8 4.9L18.7 9.7l-4.9 1.8L12 16.4l-1.8-4.9L5.3 9.7l4.9-1.8L12 3z" fill="currentColor"/><path d="M19 14.5l.9 2.4 2.4.9-2.4.9-.9 2.4-.9-2.4-2.4-.9 2.4-.9.9-2.4z" fill="currentColor" opacity=".75"/><path d="M5 15l.6 1.6L7.2 17.2l-1.6.6L5 19.4l-.6-1.6-1.6-.6 1.6-.6L5 15z" fill="currentColor" opacity=".6"/></symbol>
+      <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-arrow-up-right" viewBox="0 0 24 24"><path d="M7 17L17 7M8 7h9v9" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M16 16l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></symbol>
+      <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 2.8l2.85 5.78 6.38.93-4.62 4.5 1.09 6.36L12 17.37l-5.7 3 1.09-6.36-4.62-4.5 6.38-.93L12 2.8z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+      <symbol id="i-star-fill" viewBox="0 0 24 24"><path d="M12 2.8l2.85 5.78 6.38.93-4.62 4.5 1.09 6.36L12 17.37l-5.7 3 1.09-6.36-4.62-4.5 6.38-.93L12 2.8z" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></symbol>
+      <symbol id="i-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="13" y="4" width="7" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="4" y="13" width="7" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="13" y="13" width="7" height="7" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+      <symbol id="i-table" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3.5 9.5h17M3.5 14.5h17M9.5 4.5v15" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9M4 12h3M11 12h9" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><circle cx="15" cy="7" r="2.2" fill="var(--surface)" stroke="currentColor" stroke-width="1.9"/><circle cx="9" cy="12" r="2.2" fill="var(--surface)" stroke="currentColor" stroke-width="1.9"/><circle cx="7" cy="17" r="2.2" fill="var(--surface)" stroke="currentColor" stroke-width="1.9"/></symbol>
+      <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M12 2.8v2.2M12 19v2.2M2.8 12H5M19 12h2.2M5.5 5.5l1.6 1.6M16.9 16.9l1.6 1.6M18.5 5.5l-1.6 1.6M7.1 16.9l-1.6 1.6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></symbol>
+      <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.2A8.2 8.2 0 0 1 9.8 4a8.5 8.5 0 1 0 10.2 10.2z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></symbol>
+      <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11M7.5 10.5L12 15l4.5-4.5M5 19.5h14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V5M7.5 9.5L12 5l4.5 4.5M5 19.5h14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M9.5 7V4.8h5V7M6.5 7l.9 12.2h9.2L17.5 7M10 10.8v5.2M14 10.8v5.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="11" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M15.5 8.5V6.8a2.3 2.3 0 0 0-2.3-2.3H6.8a2.3 2.3 0 0 0-2.3 2.3v6.4a2.3 2.3 0 0 0 2.3 2.3h1.7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-play" viewBox="0 0 24 24"><path d="M8.5 5.8v12.4a.8.8 0 0 0 1.2.7l10-6.2a.8.8 0 0 0 0-1.4l-10-6.2a.8.8 0 0 0-1.2.7z" fill="currentColor"/></symbol>
+      <symbol id="i-video" viewBox="0 0 24 24"><rect x="3" y="6" width="12.5" height="12" rx="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M15.5 10.2l5-3v9.6l-5-3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+      <symbol id="i-image" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="3" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="9" cy="10" r="1.7" fill="currentColor"/><path d="M5 17l4.7-4.4 3.1 2.8 2.8-2.5L19 17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-link" viewBox="0 0 24 24"><path d="M10.2 13.8a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1.4 1.4M13.8 10.2a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1.4-1.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+      <symbol id="i-external" viewBox="0 0 24 24"><path d="M13.5 5H19v5.5M19 5l-8 8M9 5.5H7A2.5 2.5 0 0 0 4.5 8v9A2.5 2.5 0 0 0 7 19.5h9a2.5 2.5 0 0 0 2.5-2.5v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M19.5 8.5V4.5M19.5 4.5h-4M19.5 4.5A8.2 8.2 0 0 0 4.2 9M4.5 15.5v4M4.5 19.5h4M4.5 19.5A8.2 8.2 0 0 0 19.8 15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="M6 9.5l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M4.5 19.5l1-4.3L16.2 4.5a2.1 2.1 0 0 1 3 0l.3.3a2.1 2.1 0 0 1 0 3L8.8 18.5l-4.3 1zM14.5 6.2l3.3 3.3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 7.5A2.5 2.5 0 0 1 6 5h4l2 2.2h6A2.5 2.5 0 0 1 20.5 9.7v7.3a2.5 2.5 0 0 1-2.5 2.5H6a2.5 2.5 0 0 1-2.5-2.5V7.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+      <symbol id="i-file" viewBox="0 0 24 24"><path d="M6.5 3.5h7l4.5 4.5v11A1.5 1.5 0 0 1 16.5 20.5h-10A1.5 1.5 0 0 1 5 19V5a1.5 1.5 0 0 1 1.5-1.5zM13.5 3.5V8H18M8.5 12h7M8.5 15.5h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-wand" viewBox="0 0 24 24"><path d="M5 19L16.5 7.5M14.8 5.8l3.4 3.4M18.5 3.5l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7.7-1.8zM7.5 4.5l.5 1.3 1.3.5-1.3.5-.5 1.3-.5-1.3-1.3-.5 1.3-.5.5-1.3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-clipboard" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="15.5" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M9 5V4.2A1.2 1.2 0 0 1 10.2 3h3.6A1.2 1.2 0 0 1 15 4.2V5M8.5 10h7M8.5 13.5h7M8.5 17h4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+      <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 10.8v5.2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><circle cx="12" cy="7.8" r="1.1" fill="currentColor"/></symbol>
+      <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3.6l8.8 15.2a1 1 0 0 1-.9 1.5H4.1a1 1 0 0 1-.9-1.5L12 3.6z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M12 9v4.8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><circle cx="12" cy="16.7" r="1" fill="currentColor"/></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3.2l7.5 2.8v5.5c0 4.5-3.1 7.7-7.5 9.3-4.4-1.6-7.5-4.8-7.5-9.3V6L12 3.2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M8.8 12.1l2.2 2.2 4.2-4.4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8.2" cy="15.8" r="4.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M11.3 12.7L20 4M16 8l2.6 2.6M13.4 10.6l2 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5.8" rx="7.5" ry="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M4.5 5.8v6c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3v-6M4.5 11.8v6c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3v-6" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+      <symbol id="i-camera" viewBox="0 0 24 24"><path d="M4 8.5A2.5 2.5 0 0 1 6.5 6h1.7l1.1-1.8h5.4L15.8 6h1.7A2.5 2.5 0 0 1 20 8.5v8A2.5 2.5 0 0 1 17.5 19h-11A2.5 2.5 0 0 1 4 16.5v-8z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><circle cx="12" cy="12.3" r="3.4" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+      <symbol id="i-wallet" viewBox="0 0 24 24"><rect x="3.5" y="6.5" width="17" height="13" rx="3.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6.5 6.5V5.2A1.7 1.7 0 0 1 8.2 3.5h9.3A1.7 1.7 0 0 1 19.2 5.2v1.3M16 12.8h4.5v3H16a1.5 1.5 0 0 1 0-3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+    </defs>
+  </svg>
+
+  <div id="app">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <a class="brand" href="/" aria-label="RefPod 홈">
+          <span class="brand-mark"><svg class="icon"><use href="#i-logo"></use></svg></span>
+          <span class="brand-word">Ref<span>Pod</span></span>
+          <span class="brand-tag">레퍼런스 지갑</span>
+        </a>
+        <div class="topbar-actions">
+          <button class="mode-pill" id="modePill" type="button" title="분석 방식 설정 열기">
+            <span class="mode-dot"></span>
+            <span id="modePillText">AI 자동 분석</span>
+            <svg class="icon icon-sm"><use href="#i-chevron-down"></use></svg>
+          </button>
+          <div class="export-wrap">
+            <button class="btn btn-outline topbar-btn" id="exportBtn" type="button" aria-haspopup="true" aria-expanded="false">
+              <svg class="icon"><use href="#i-download"></use></svg>
+              <span>내보내기</span>
+              <svg class="icon icon-sm"><use href="#i-chevron-down"></use></svg>
+            </button>
+            <div class="export-menu" id="exportMenu" hidden>
+              <div class="export-menu-label">저장 · 내보내기</div>
+              <button type="button" class="export-item" data-export="xlsx">
+                <span class="export-ic"><svg class="icon"><use href="#i-table"></use></svg></span>
+                <span><b>엑셀 시트 (.xlsx)</b><small>썸네일 이미지 포함 · 10컬럼 + 확장</small></span>
+              </button>
+              <button type="button" class="export-item" data-export="csv">
+                <span class="export-ic"><svg class="icon"><use href="#i-file"></use></svg></span>
+                <span><b>CSV (.csv)</b><small>UTF-8 · 엑셀에서 바로 열기</small></span>
+              </button>
+              <button type="button" class="export-item" data-export="tsv">
+                <span class="export-ic"><svg class="icon"><use href="#i-clipboard"></use></svg></span>
+                <span><b>Google Sheets용 TSV 복사</b><small>탭 구분 · 시트에 Ctrl+V로 붙여넣기</small></span>
+              </button>
+              <div class="export-sep"></div>
+              <div class="export-menu-label">백업 · 복원</div>
+              <button type="button" class="export-item" data-export="backup">
+                <span class="export-ic"><svg class="icon"><use href="#i-download"></use></svg></span>
+                <span><b>전체 백업 (.zip)</b><small>데이터 + 미디어 파일</small></span>
+              </button>
+              <button type="button" class="export-item" data-export="restore">
+                <span class="export-ic"><svg class="icon"><use href="#i-upload"></use></svg></span>
+                <span><b>백업 복원 (.zip)</b><small>기존 데이터에 병합 또는 전체 교체</small></span>
+              </button>
+            </div>
+          </div>
+          <button class="icon-btn topbar-icon" id="themeToggle" type="button" title="다크 모드 전환" aria-label="다크 모드 전환">
+            <svg class="icon"><use id="themeIconUse" href="#i-moon"></use></svg>
+          </button>
+          <button class="icon-btn topbar-icon" id="settingsBtn" type="button" title="설정" aria-label="설정">
+            <svg class="icon"><use href="#i-settings"></use></svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="page">
+      <section class="hero" aria-label="빠른 수집">
+        <div class="hero-orb hero-orb-a"></div>
+        <div class="hero-orb hero-orb-b"></div>
+        <div class="hero-ring"></div>
+        <div class="hero-copy">
+          <div class="hero-eyebrow"><svg class="icon icon-sm"><use href="#i-sparkles"></use></svg> PERSONAL REFERENCE WALLET</div>
+          <h1>영감을 담아두는<br><em>나만의 레퍼런스 지갑.</em></h1>
+          <p>영상·이미지·SNS 레퍼런스를 한곳에 모으고,<br class="desktop-br"> 6축 분석과 프롬프트까지 한 번에 정리하세요.</p>
+          <div class="hero-stats">
+            <div class="stat-pill"><b id="totalStat">—</b><span>총 레퍼런스</span></div>
+            <div class="stat-pill"><b id="favStat">—</b><span>즐겨찾기</span></div>
+            <div class="stat-pill"><b id="analyzedStat">—</b><span>분석 리포트</span></div>
+          </div>
+        </div>
+        <form class="capture-card" id="captureForm" autocomplete="off">
+          <div class="capture-head">
+            <span class="capture-kicker">QUICK CAPTURE</span>
+            <span class="capture-sub">URL을 붙여넣고 Enter</span>
+          </div>
+          <div class="capture-row">
+            <div class="url-wrap">
+              <span class="url-source-pill" id="urlSourceBadge" data-source=""><span class="dot"></span><span id="urlSourceText">자동 감지</span></span>
+              <input id="urlInput" type="text" inputmode="url" spellcheck="false" placeholder="YouTube · Instagram · Xiaohongshu · TVCF · ShotDeck 링크" aria-label="레퍼런스 URL">
+            </div>
+            <button class="btn btn-primary btn-collect" id="collectBtn" type="submit">
+              <span id="collectBtnText">수집</span>
+              <svg class="icon"><use href="#i-arrow-right"></use></svg>
+            </button>
+          </div>
+          <div class="capture-foot">
+            <button type="button" class="btn-attach" id="pickFilesBtn">
+              <svg class="icon icon-sm"><use href="#i-plus"></use></svg>
+              이미지·영상 파일 추가
+            </button>
+            <span class="capture-or">또는 여기로 드래그 앤 드롭</span>
+            <span class="capture-kbd"><kbd>Ctrl</kbd><kbd>V</kbd> 캡처 붙여넣기</span>
+          </div>
+        </form>
+      </section>
+
+      <section class="filter-panel" aria-label="검색과 필터">
+        <div class="filter-top">
+          <div class="search-box">
+            <svg class="icon"><use href="#i-search"></use></svg>
+            <input id="searchInput" type="text" placeholder="제목·키워드·메모·프롬프트·리포트 통합 검색" aria-label="통합 검색" spellcheck="false">
+            <kbd class="search-kbd">/</kbd>
+            <button type="button" class="search-clear" id="searchClear" hidden aria-label="검색어 지우기"><svg class="icon icon-sm"><use href="#i-x"></use></svg></button>
+          </div>
+          <button type="button" class="fav-toggle" id="favFilter">
+            <svg class="icon"><use href="#i-star"></use></svg>
+            <span>즐겨찾기만</span>
+          </button>
+        </div>
+        <div class="chip-row">
+          <span class="chip-label">출처</span>
+          <div class="chips" id="sourceChips"></div>
+        </div>
+        <div class="chip-row">
+          <span class="chip-label">6축</span>
+          <div class="chips" id="axisChips"></div>
+        </div>
+      </section>
+
+      <section class="content-head">
+        <div class="content-title">
+          <h2 id="listTitle">레퍼런스 지갑</h2>
+          <p id="resultCount">레퍼런스를 불러오는 중…</p>
+        </div>
+        <div class="content-actions">
+          <label class="sort-wrap" aria-label="정렬">
+            <select id="sortSelect">
+              <option value="newest">최신순</option>
+              <option value="oldest">오래된순</option>
+              <option value="no">번호순 (No.)</option>
+              <option value="title">제목순</option>
+            </select>
+            <svg class="icon icon-sm"><use href="#i-chevron-down"></use></svg>
+          </label>
+          <div class="view-toggle" role="tablist" aria-label="보기 방식">
+            <button type="button" class="view-btn active" data-view="wallet" role="tab" aria-selected="true">
+              <svg class="icon icon-sm"><use href="#i-grid"></use></svg><span>지갑 뷰</span>
+            </button>
+            <button type="button" class="view-btn" data-view="sheet" role="tab" aria-selected="false">
+              <svg class="icon icon-sm"><use href="#i-table"></use></svg><span>시트 뷰</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section id="walletView" class="wallet-grid" aria-live="polite"></section>
+
+      <section id="sheetView" class="sheet-card" hidden>
+        <div class="sheet-hint">
+          <svg class="icon icon-sm"><use href="#i-pencil"></use></svg>
+          <span>셀을 클릭하면 바로 수정할 수 있어요 · <b>Enter</b> 저장 / <b>Esc</b> 취소 · 썸네일·캡처 클릭 시 상세 열기</span>
+          <span class="sheet-saved" id="sheetSaved"></span>
+        </div>
+        <div class="table-scroll" id="sheetScroll">
+          <table class="ref-table" aria-label="레퍼런스 시트">
+            <colgroup>
+              <col style="width:56px"><col style="width:102px"><col style="width:148px"><col style="width:116px"><col style="width:112px">
+              <col style="width:108px"><col style="width:136px"><col style="width:144px"><col style="width:176px"><col style="width:262px">
+            </colgroup>
+            <thead>
+              <tr>
+                <th>No.</th>
+                <th>출처</th>
+                <th>URL(레퍼런스 페이지)</th>
+                <th>썸네일</th>
+                <th>캡처 이미지</th>
+                <th>축</th>
+                <th>핵심 키워드</th>
+                <th>왜 골랐나 (한 줄)</th>
+                <th>프롬프트 지시어</th>
+                <th>AI 분석 리포트</th>
+              </tr>
+            </thead>
+            <tbody id="sheetBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="emptyState" class="empty-state" hidden></section>
+    </main>
+  </div>
+
+  <div id="drawerRoot" class="drawer-root" hidden></div>
+  <div id="modalRoot" class="modal-root" hidden></div>
+  <div id="toastRoot" class="toast-root" aria-live="polite"></div>
+
+  <div id="dropOverlay" class="drop-overlay" hidden aria-hidden="true">
+    <div class="drop-box">
+      <div class="drop-ic"><svg class="icon"><use href="#i-upload"></use></svg></div>
+      <h3 id="dropTitle">여기에 놓으면 새 레퍼런스로 저장돼요</h3>
+      <p id="dropDesc">이미지(PNG·JPG·WEBP)와 영상(MP4·MOV·WEBM)을 놓아 주세요</p>
+    </div>
+  </div>
+
+  <input type="file" id="quickFiles" hidden multiple accept=".png,.jpg,.jpeg,.webp,.gif,.mp4,.mov,.webm,.m4v">
+  <input type="file" id="drawerFiles" hidden multiple accept=".png,.jpg,.jpeg,.webp,.gif,.mp4,.mov,.webm,.m4v">
+  <input type="file" id="restoreFile" hidden accept=".zip,application/zip">
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,25 @@
+{
+  "name": "refpod",
+  "version": "1.0.0",
+  "private": true,
+  "description": "RefPod (레프팟) - 개인용 크리에이티브 레퍼런스 지갑",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server/index.js",
+    "seed-media": "node scripts/generate-seed-media.js",
+    "test": "node --disable-warning=ExperimentalWarning --test tests/api.test.js",
+    "test:ui": "node --disable-warning=ExperimentalWarning tests/e2e.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "dependencies": {
+    "adm-zip": "^0.6.1",
+    "exceljs": "^4.4.0",
+    "express": "^5.3.0",
+    "multer": "^2.5.0"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.66.0"
+  }
+}
