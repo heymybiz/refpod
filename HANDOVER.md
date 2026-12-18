@@ -147,7 +147,11 @@ D:\Saas\Refpod\
 │  ├─ exporter.js              # XLSX(썸네일 삽입 + 6축 가이드 시트), CSV, TSV, ZIP 백업/복원
 │  └─ seed.js                  # 최초 실행 시 시드 3건 생성 (TVCF·ShotDeck·YouTube)
 ├─ scripts/
-│  └─ generate-seed-media.js   # 시드용 썸네일/캡처 PNG 생성기 (외부 라이브러리 없음)
+│  ├─ generate-seed-media.js   # 시드용 썸네일/캡처 PNG 생성기 (외부 라이브러리 없음)
+│  └─ inventory-data.js        # 데이터 인벤토리(읽기 전용: DB 카운트·미디어 용량·해시 목록)
+├─ docs/
+│  ├─ PRD_REPLY_v1.md          # 비공개 웹앱 전환 PRD v1.0 개발팀 1차 회신 (Render+OIDC 권고, 비용·일정·증빙 양식)
+│  └─ data-inventory-2026-12-18.json  # M0 데이터 인벤토리 실측 결과
 ├─ public/
 │  ├─ index.html               # SPA 셸 + SVG 아이콘 스프라이트
 │  ├─ favicon.svg
@@ -552,7 +556,7 @@ D:\Saas\Refpod\
 
 ### P0 — 바로 할 수 있는 것
 1. **제공사 기본 모델 목록 최신화** (API 키 경로 기본값 `gpt-4.1`, `gemini-2.5-flash`, `claude-sonnet-4-5`, `openai/gpt-4o`가 구세대. OAuth 경로는 최신 모델 목록 반영됨. 직접 입력 기능 유지)
-2. **외부 접속(배포) 준비:** 현재 RefPod은 로컬 `127.0.0.1` + `node:sqlite` + 로컬 `data/media/` 구조라 정적 호스팅(Firebase Hosting)에는 그대로 올릴 수 없음. 배포하려면 ① 인증(비밀번호/토큰) 추가, ② 영속 볼륨이 있는 컨테이너 호스팅(Cloud Run + 볼륨/GCS, Fly.io/Render/Railway + 디스크, VPS 등) 또는 ③ DB·미디어를 외부 스토리지로 이전 중 선택 필요. 자세한 검토는 배포 검토 메모 참고
+2. **외부 접속(배포) 준비:** 비공개 웹앱 전환 PRD v1.0의 1차 회신은 `docs/PRD_REPLY_v1.md` 참고(권고: Render Starter + 10GB Persistent Disk(Singapore) + Google OIDC + 초대 허용목록, 월 약 $9.50). 운영자 승인 후 M1(서버 모드·인증·보관함 격리·미디어 권한·readiness/볼륨 표식)부터 구현. `REFPOD_MODE=server`·`REFPOD_DATA_DIR=/var/data/refpod` 설계와 M0 인벤토리(`scripts/inventory-data.js`)는 문서화 완료, 서버 모드 코드는 아직 미구현
 
 ### P1 — 기능 확장
 3. **영상 원본 분석 옵션:** Gemini Files API/YouTube URL 기반 영상 분석을 방식 B에 추가. 비용·토큰 가드, 실패 시 이미지 프레임 분석 폴백, 설정 UI에 사용 여부·모델 선택 추가
@@ -578,6 +582,7 @@ D:\Saas\Refpod\
 | 2026-12-17 | xAI(Grok) API 키 제공사 추가 + **OAuth 로그인 연결 구현**(OpenAI Codex 루프백 PKCE, xAI 디바이스 코드, Google Antigravity CLI 브리지, CLI 로그인 가져오기, 토큰 자동 갱신). 테스트 10/10·E2E 13단계 통과, 세 제공사 실측 연결 테스트 OK, `data/config.json` 세 제공사 OAuth 연결 완료 |
 | 2026-12-18 | **사용성·안전성 업그레이드(P0/P1)**: 원본 이미지 보존(해시·미리보기 분리), 분석 비파괴 적용(제안·이전 버전 되돌리기·전송 이미지 표시), 스테이징 복원, 빠른 수집(저장하고 계속), 검색 AND·`#태그`·이유 없음 필터, 필터 범위 내보내기, 캡처→원본 영상 장면 이동. 테스트 11/11·E2E 13단계 통과, README/HANDOVER 갱신. GitHub 푸시(`cdb45ef`) |
 | 2026-12-18 | 외부 접속(배포) 검토: Firebase Hosting은 정적 전용, App Hosting(Cloud Run)은 인메모리 디스크·인증 부재·로컬 OAuth/CLI 의존·Blaze 필요로 현 구조 그대로 배포 불가 → 10-4에 정리. 로컬 서버 새 코드로 재시작 |
+| 2026-12-18 | 비공개 웹앱 전환 PRD v1.0 1차 회신: Render Starter+10GB 디스크(Singapore, 월 약 $9.50) + Google OIDC + 초대 허용목록 권고, M0 인벤토리(시드 3건·미디어 9개 10.27MB·리비전 0) 실측, 일정·중단·백업/롤백·증빙 양식 작성(`docs/PRD_REPLY_v1.md`, `scripts/inventory-data.js`). 배포·결제·실데이터 이관은 승인 대기로 미실행 |
 
 ---
 

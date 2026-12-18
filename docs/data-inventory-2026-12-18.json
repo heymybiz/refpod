@@ -1,0 +1,60 @@
+{
+  "generatedAt": "2026-12-18T01:38:28.431Z",
+  "dataDir": "D:\\Saas\\Refpod\\data",
+  "schema": {
+    "tables": [
+      "app_meta",
+      "ref_revisions",
+      "refs",
+      "sqlite_sequence"
+    ],
+    "hasRevisionsTable": true
+  },
+  "references": {
+    "total": 3,
+    "withUrl": 3,
+    "localOnly": 0,
+    "favorites": 1,
+    "analyzed": 3,
+    "bySource": {
+      "tvcf": 1,
+      "shotdeck": 1,
+      "youtube": 1
+    },
+    "byAnalysisMode": {
+      "seed": 3
+    },
+    "reportChars": 6747,
+    "maxReportChars": 2333
+  },
+  "revisions": 0,
+  "captures": {
+    "total": 6,
+    "images": 6,
+    "videos": 0,
+    "withSourceVideo": 0,
+    "withPreview": 0,
+    "withMemo": 0
+  },
+  "media": {
+    "files": 9,
+    "bytes": 10773554,
+    "mb": 10.27,
+    "maxFile": {
+      "name": "seed_tvcf.png",
+      "bytes": 1465431
+    },
+    "referencedFiles": 9,
+    "unreferencedFiles": 0,
+    "externalThumbnails": 0
+  },
+  "database": {
+    "fileBytes": 36864,
+    "walBytes": 49472
+  },
+  "externalHosts": {
+    "tvcf.co.kr": 1,
+    "shotdeck.com": 1,
+    "youtu.be": 1
+  }
+}
