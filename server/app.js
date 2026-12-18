@@ -11,6 +11,10 @@ const pkg = require('../package.json');
 const { createConfigStore } = require('./config');
 const { createDatabase } = require('./db');
 const { seedIfNeeded } = require('./seed');
+const { isServerMode, getLimits, formatMiB } = require('./settings');
+const { prepareServerVolume } = require('./volume');
+const { createAuth } = require('./auth');
+const { createRateLimiter, clientIp } = require('./ratelimit');
 const {
   SOURCE_KEYS,
   sourceLabel,
@@ -26,6 +30,7 @@ const {
   extOf,
   mimeFromExt,
   isLocalMediaUrl,
+  mediaUrlToFilePath,
   isAllowedMediaUrlValue,
   removeMediaFiles,
   getMediaStats,
@@ -76,14 +81,35 @@ function fixOriginalName(name) {
 
 function createApp(options = {}) {
   const dataDir = path.resolve(options.dataDir || process.env.REFPOD_DATA_DIR || path.join(ROOT_DIR, 'data'));
+  const serverMode =
+    options.mode === 'server' || (options.mode === undefined && isServerMode());
+
+  if (serverMode) {
+    // 볼륨 표식/스키마 검증: 실패 시 예외를 던져 서버가 준비되지 않도록 한다(자동 시드 없음).
+    prepareServerVolume(dataDir);
+  }
+
   fs.mkdirSync(dataDir, { recursive: true });
   const mediaDir = path.join(dataDir, 'media');
   fs.mkdirSync(mediaDir, { recursive: true });
 
-  const configStore = createConfigStore(dataDir);
+  const limits = getLimits();
+  const configStore = createConfigStore(dataDir, {
+    defaultMode: serverMode ? 'manual' : 'auto',
+    disableOAuth: serverMode,
+  });
   const oauthManager = createOAuthManager({ configStore, ...(options.oauthOptions || {}) });
   const db = createDatabase(dataDir);
-  if (!options.skipSeed) seedIfNeeded(db, mediaDir);
+  if (!options.skipSeed && !serverMode) seedIfNeeded(db, mediaDir);
+
+  let auth = null;
+  if (serverMode) {
+    const authOptions = { ...(options.authOptions || {}) };
+    if (authOptions.publicUrl === undefined && process.env.REFPOD_PUBLIC_URL) {
+      authOptions.publicUrl = process.env.REFPOD_PUBLIC_URL;
+    }
+    auth = createAuth({ db, options: authOptions });
+  }
 
   const app = express();
   app.disable('x-powered-by');
@@ -92,8 +118,71 @@ function createApp(options = {}) {
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
+    if (serverMode) {
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    }
     next();
   });
+
+  /* ---------------------------- Server mode gate ------------------------- */
+
+  const vaultIdOf = (req) => (serverMode ? req.user.id : null);
+
+  if (serverMode) {
+    const rateLimits = options.rateLimits || {};
+    const authLimiter = createRateLimiter({
+      windowMs: 60 * 1000,
+      max: Number(rateLimits.authPerMinute) > 0 ? Number(rateLimits.authPerMinute) : 30,
+    });
+    const apiLimiter = createRateLimiter({
+      windowMs: 60 * 1000,
+      max: Number(rateLimits.apiPerMinute) > 0 ? Number(rateLimits.apiPerMinute) : 1200,
+    });
+
+    app.use(auth.attachUser);
+
+    app.use('/api/auth/google', (req, res, next) => {
+      const gate = authLimiter(clientIp(req));
+      if (!gate.ok) {
+        res.setHeader('Retry-After', String(gate.retryAfterSec));
+        res.status(429).json({ error: '로그인 요청이 너무 많아요. 잠시 후 다시 시도해 주세요.', code: 'RATE_LIMITED' });
+        return;
+      }
+      next();
+    });
+
+    app.get('/api/auth/me', (req, res) => {
+      res.json(auth.me(req));
+    });
+    app.get('/api/auth/google/start', (req, res) => auth.startLogin(req, res));
+    app.get('/api/auth/google/callback', (req, res, next) => {
+      auth.handleCallback(req, res).catch(next);
+    });
+
+    app.use('/api', (req, res, next) => {
+      // 공개 엔드포인트: 준비 상태 확인(health)만 인증 없이 허용
+      if (req.method === 'GET' && req.path === '/health') return next();
+      if (!req.user) {
+        res.status(401).json({ error: '로그인이 필요해요.', code: 'UNAUTHENTICATED' });
+        return;
+      }
+      const csrf = auth.checkCsrf(req);
+      if (csrf) {
+        res.status(csrf.status).json({ error: csrf.error, code: csrf.code });
+        return;
+      }
+      const gate = apiLimiter(req.user.id);
+      if (!gate.ok) {
+        res.setHeader('Retry-After', String(gate.retryAfterSec));
+        res.status(429).json({ error: '요청이 너무 많아요. 잠시 후 다시 시도해 주세요.', code: 'RATE_LIMITED' });
+        return;
+      }
+      next();
+    });
+
+    app.use('/media', auth.requireAuth);
+  }
 
   const startedAt = new Date().toISOString();
 
@@ -136,10 +225,11 @@ function createApp(options = {}) {
   }
 
   function exportRefsForRequest(req) {
+    const vaultId = vaultIdOf(req);
     if (req.query.scope === 'filtered') {
-      return db.listRefs(parseListFilters(req.query)).items;
+      return db.listRefs(parseListFilters(req.query), vaultId).items;
     }
-    return db.listAllRefs();
+    return db.listAllRefs(vaultId);
   }
 
   function sha256OfFile(filePath) {
@@ -150,15 +240,153 @@ function createApp(options = {}) {
     }
   }
 
-  function getRefOr404(id) {
-    const ref = db.getRef(id);
+  function getRefOr404(req, id) {
+    const ref = db.getRef(id, vaultIdOf(req));
     if (!ref) throw httpError(404, '레퍼런스를 찾을 수 없어요. 이미 삭제되었을 수 있어요.', 'NOT_FOUND');
     return ref;
+  }
+
+  /**
+   * 빠른 수집(백그라운드 미리보기) 예약. 서버 재시작 시 pending 항목 재개에도 사용한다.
+   */
+  function scheduleBackgroundEnrich(ref, vaultId) {
+    const targetId = ref.id;
+    const url = ref.url || '';
+    const snapshot = { ...ref, title: '' };
+    setImmediate(() => {
+      enrichReference(snapshot, { mediaDir, overwrite: false })
+        .then((enrich) => {
+          try {
+            const current = db.getRef(targetId, vaultId);
+            if (!current) return;
+            const updates = enrich.updates || {};
+            const patch = {};
+            const host = url ? new URL(url).hostname.replace(/^www\./, '') : '';
+            if (updates.title && (!current.title || current.title === host)) {
+              patch.title = updates.title;
+            }
+            if (updates.thumbnail && !current.thumbnail) {
+              patch.thumbnail = updates.thumbnail;
+            }
+            const nextMeta = { ...current.meta, ...(updates.meta || {}) };
+            if (updates.meta && updates.meta.thumbnailAuto) nextMeta.thumbnailAuto = true;
+            patch.meta = nextMeta;
+            db.updateRef(targetId, patch, vaultId);
+          } catch {
+            // ignore background update failures (e.g. server closing)
+          }
+        })
+        .catch(() => {
+          try {
+            const current = db.getRef(targetId, vaultId);
+            if (!current) return;
+            db.updateRef(
+              targetId,
+              {
+                title: current.title || (url ? new URL(url).hostname.replace(/^www\./, '') : ''),
+                meta: {
+                  ...current.meta,
+                  fetchStatus: 'blocked',
+                  fetchMessage: BLOCKED_MESSAGE,
+                  fetchedAt: new Date().toISOString(),
+                },
+              },
+              vaultId
+            );
+          } catch {
+            // ignore
+          }
+        });
+    });
+  }
+
+  function resumePendingFetches() {
+    let pending = [];
+    try {
+      pending = db.listPendingRefs();
+    } catch {
+      return;
+    }
+    for (const item of pending) {
+      scheduleBackgroundEnrich(item.ref, serverMode ? item.vaultId : null);
+    }
+  }
+
+  function serverUploadGuard(req, res, next) {
+    if (!serverMode) return next();
+    const len = Number(req.headers['content-length'] || 0);
+    if (Number.isFinite(len) && len > limits.maxRequestBytes) {
+      return next(
+        httpError(
+          413,
+          `요청 크기가 서버 한도(${formatMiB(limits.maxRequestBytes)})를 초과했어요. 파일을 나눠서 올려 주세요.`,
+          'PAYLOAD_TOO_LARGE'
+        )
+      );
+    }
+    const stats = getMediaStats(mediaDir);
+    if (stats.bytes >= limits.mediaQuotaBytes) {
+      return next(
+        httpError(
+          413,
+          `저장 공간 한도(${formatMiB(limits.mediaQuotaBytes)})에 도달했어요. 기존 자료는 그대로 유지되고 새 업로드만 막혀요.`,
+          'MEDIA_QUOTA_EXCEEDED'
+        )
+      );
+    }
+    if (Number.isFinite(len) && len > 0 && stats.bytes + len > limits.mediaQuotaBytes) {
+      return next(
+        httpError(413, '저장 공간이 부족해요. 남은 공간으로는 이 업로드를 받을 수 없어요.', 'MEDIA_QUOTA_EXCEEDED')
+      );
+    }
+    return next();
+  }
+
+  function assertFresh(ref, baseUpdatedAt) {
+    if (!serverMode || baseUpdatedAt === undefined) return;
+    if (String(baseUpdatedAt) !== String(ref.updated_at)) {
+      const err = httpError(
+        409,
+        '다른 곳에서 먼저 수정되었어요. 최신 내용을 불러온 뒤 다시 시도해 주세요.',
+        'CONFLICT'
+      );
+      err.data = { reference: ref };
+      throw err;
+    }
   }
 
   /* ------------------------------- Health ------------------------------- */
 
   app.get('/api/health', (req, res) => {
+    if (serverMode) {
+      // 공개 준비 상태: 서버 모드에서는 인증 없이 최소 정보만 노출한다.
+      const payload = {
+        ok: true,
+        name: 'RefPod',
+        version: pkg.version,
+        mode: 'server',
+        ready: true,
+        startedAt,
+        limits,
+      };
+      if (req.user) {
+        const facets = db.getFacets(req.user.id);
+        const media = getMediaStats(mediaDir);
+        const pub = configStore.getPublic();
+        const active = pub.providers[pub.provider];
+        payload.apiConfigured = Boolean(active && active.configured);
+        payload.counts = {
+          references: facets.total,
+          favorites: facets.favorites,
+          analyzed: facets.analyzed,
+          mediaFiles: media.files,
+          mediaBytes: media.bytes,
+        };
+        payload.user = req.user;
+      }
+      res.json(payload);
+      return;
+    }
     const facets = db.getFacets();
     const media = getMediaStats(mediaDir);
     const pub = configStore.getPublic();
@@ -182,15 +410,21 @@ function createApp(options = {}) {
     });
   });
 
+  if (!serverMode) {
+    app.get('/api/auth/me', (req, res) => {
+      res.json({ authenticated: true, mode: 'local', user: null, oidcConfigured: false, limits: null });
+    });
+  }
+
   /* ----------------------------- References ----------------------------- */
 
   app.get('/api/references', (req, res) => {
-    const result = db.listRefs(parseListFilters(req.query));
+    const result = db.listRefs(parseListFilters(req.query), vaultIdOf(req));
     res.json(result);
   });
 
   app.get('/api/references/:id', (req, res) => {
-    const ref = getRefOr404(req.params.id);
+    const ref = getRefOr404(req, req.params.id);
     res.json({ reference: ref });
   });
 
@@ -204,7 +438,7 @@ function createApp(options = {}) {
     const ytId = url ? parseYouTubeId(url) : null;
 
     if (url) {
-      const duplicate = db.findByUrlOrYouTube(url, ytId);
+      const duplicate = db.findByUrlOrYouTube(url, ytId, vaultIdOf(req));
       if (duplicate) {
         const noLabel = String(duplicate.no ?? duplicate.id).padStart(2, '0');
         return res.json({
@@ -215,65 +449,30 @@ function createApp(options = {}) {
       }
     }
 
-    let ref = db.createRef({
-      source,
-      url,
-      title: '',
-      thumbnail: '',
-      meta: {},
-    });
+    let ref = db.createRef(
+      {
+        source,
+        url,
+        title: '',
+        thumbnail: '',
+        meta: {},
+      },
+      vaultIdOf(req)
+    );
     let notice = null;
 
     if (url && background) {
       // 빠른 수집: 레코드를 먼저 저장하고 응답한 뒤, 제목·썸네일 준비는 백그라운드에서 마친다.
       const fallbackTitle = url ? new URL(url).hostname.replace(/^www\./, '') : '';
-      ref = db.updateRef(ref.id, {
-        title: fallbackTitle,
-        meta: { fetchStatus: 'pending', fetchedAt: new Date().toISOString() },
-      });
-      const targetId = ref.id;
-      const snapshot = { ...ref, title: '' };
-      setImmediate(() => {
-        enrichReference(snapshot, { mediaDir, overwrite: false })
-          .then((enrich) => {
-            try {
-              const current = db.getRef(targetId);
-              if (!current) return;
-              const updates = enrich.updates || {};
-              const patch = {};
-              const host = url ? new URL(url).hostname.replace(/^www\./, '') : '';
-              if (updates.title && (!current.title || current.title === host)) {
-                patch.title = updates.title;
-              }
-              if (updates.thumbnail && !current.thumbnail) {
-                patch.thumbnail = updates.thumbnail;
-              }
-              const nextMeta = { ...current.meta, ...(updates.meta || {}) };
-              if (updates.meta && updates.meta.thumbnailAuto) nextMeta.thumbnailAuto = true;
-              patch.meta = nextMeta;
-              db.updateRef(targetId, patch);
-            } catch {
-              // ignore background update failures (e.g. server closing)
-            }
-          })
-          .catch(() => {
-            try {
-              const current = db.getRef(targetId);
-              if (!current) return;
-              db.updateRef(targetId, {
-                title: current.title || (url ? new URL(url).hostname.replace(/^www\./, '') : ''),
-                meta: {
-                  ...current.meta,
-                  fetchStatus: 'blocked',
-                  fetchMessage: BLOCKED_MESSAGE,
-                  fetchedAt: new Date().toISOString(),
-                },
-              });
-            } catch {
-              // ignore
-            }
-          });
-      });
+      ref = db.updateRef(
+        ref.id,
+        {
+          title: fallbackTitle,
+          meta: { fetchStatus: 'pending', fetchedAt: new Date().toISOString() },
+        },
+        vaultIdOf(req)
+      );
+      scheduleBackgroundEnrich(ref, vaultIdOf(req));
       return res.status(201).json({
         reference: ref,
         duplicate: false,
@@ -286,19 +485,23 @@ function createApp(options = {}) {
       try {
         const enrich = await enrichReference(ref, { mediaDir, overwrite: false });
         if (enrich.updates && Object.keys(enrich.updates).length) {
-          ref = db.updateRef(ref.id, enrich.updates);
+          ref = db.updateRef(ref.id, enrich.updates, vaultIdOf(req));
         }
         notice = enrich.notice || null;
       } catch {
-        ref = db.updateRef(ref.id, {
-          title: ref.title || (url ? new URL(url).hostname.replace(/^www\./, '') : ''),
-          meta: {
-            ...ref.meta,
-            fetchStatus: 'blocked',
-            fetchMessage: BLOCKED_MESSAGE,
-            fetchedAt: new Date().toISOString(),
+        ref = db.updateRef(
+          ref.id,
+          {
+            title: ref.title || (url ? new URL(url).hostname.replace(/^www\./, '') : ''),
+            meta: {
+              ...ref.meta,
+              fetchStatus: 'blocked',
+              fetchMessage: BLOCKED_MESSAGE,
+              fetchedAt: new Date().toISOString(),
+            },
           },
-        });
+          vaultIdOf(req)
+        );
         notice = { type: 'warning', message: BLOCKED_MESSAGE };
       }
     }
@@ -307,7 +510,7 @@ function createApp(options = {}) {
   });
 
   app.post('/api/references/:id/refetch', async (req, res) => {
-    const ref = getRefOr404(req.params.id);
+    const ref = getRefOr404(req, req.params.id);
     if (!ref.url) {
       return res.json({
         reference: ref,
@@ -322,7 +525,7 @@ function createApp(options = {}) {
     }
     const oldThumb = ref.thumbnail;
     const enrich = await enrichReference(ref, { mediaDir, overwrite: true });
-    const updated = db.updateRef(ref.id, enrich.updates || {});
+    const updated = db.updateRef(ref.id, enrich.updates || {}, vaultIdOf(req));
     if (oldThumb && oldThumb !== updated.thumbnail) pruneUnusedMedia([oldThumb]);
     res.json({
       reference: updated,
@@ -331,8 +534,9 @@ function createApp(options = {}) {
   });
 
   app.patch('/api/references/:id', (req, res) => {
-    const ref = getRefOr404(req.params.id);
+    const ref = getRefOr404(req, req.params.id);
     const body = isPlainObject(req.body) ? req.body : {};
+    assertFresh(ref, body.base_updated_at);
     const patch = {};
 
     if ('source' in body) {
@@ -419,14 +623,14 @@ function createApp(options = {}) {
       throw httpError(400, '수정할 필드가 없어요.', 'VALIDATION_ERROR');
     }
 
-    const updated = db.updateRef(ref.id, patch);
+    const updated = db.updateRef(ref.id, patch, vaultIdOf(req));
     pruneUnusedMedia(allMediaUrlsOfRef(ref));
     res.json({ reference: updated });
   });
 
   app.delete('/api/references/:id', (req, res) => {
-    const ref = getRefOr404(req.params.id);
-    const deleted = db.deleteRef(ref.id);
+    const ref = getRefOr404(req, req.params.id);
+    const deleted = db.deleteRef(ref.id, vaultIdOf(req));
     pruneUnusedMedia(allMediaUrlsOfRef(ref));
     res.json({ ok: true, deletedId: deleted.id });
   });
@@ -453,7 +657,10 @@ function createApp(options = {}) {
 
   const mediaUpload = multer({
     storage: mediaStorage,
-    limits: { fileSize: 400 * 1024 * 1024, files: 24 },
+    limits: {
+      fileSize: serverMode ? limits.maxRequestBytes : 400 * 1024 * 1024,
+      files: 24,
+    },
     fileFilter(req, file, cb) {
       if (!uploadKind(file.originalname, file.mimetype)) {
         const err = new Error(
@@ -471,12 +678,13 @@ function createApp(options = {}) {
     '/api/references/:id/media',
     (req, res, next) => {
       try {
-        req.refpodRef = getRefOr404(req.params.id);
+        req.refpodRef = getRefOr404(req, req.params.id);
         next();
       } catch (err) {
         next(err);
       }
     },
+    serverUploadGuard,
     mediaUpload.any(),
     (req, res, next) => {
       try {
@@ -584,7 +792,7 @@ function createApp(options = {}) {
         for (const fp of cleanupPaths) cleanupFile(fp);
         if (!added.length) throw httpError(400, '추가할 수 있는 파일이 없어요.', 'VALIDATION_ERROR');
 
-        const updated = db.updateRef(ref.id, { captures, thumbnail, meta });
+        const updated = db.updateRef(ref.id, { captures, thumbnail, meta }, vaultIdOf(req));
         res.locals.filesCommitted = true;
         if (thumbnailSet && ref.thumbnail && ref.thumbnail !== thumbnail) pruneUnusedMedia([ref.thumbnail]);
         res.status(201).json({ reference: updated, added, thumbnailSet });
@@ -595,7 +803,7 @@ function createApp(options = {}) {
   );
 
   app.delete('/api/references/:id/captures/:captureId', (req, res) => {
-    const ref = getRefOr404(req.params.id);
+    const ref = getRefOr404(req, req.params.id);
     const captures = ref.captures || [];
     const target = captures.find((c) => c.id === req.params.captureId);
     if (!target) throw httpError(404, '캡처를 찾을 수 없어요.', 'NOT_FOUND');
@@ -607,7 +815,7 @@ function createApp(options = {}) {
       thumbnail = nextImage ? nextImage.url : '';
       meta.thumbnailAuto = false;
     }
-    const updated = db.updateRef(ref.id, { captures: remaining, thumbnail, meta });
+    const updated = db.updateRef(ref.id, { captures: remaining, thumbnail, meta }, vaultIdOf(req));
     pruneUnusedMedia([target.url, target.previewUrl, ref.thumbnail]);
     res.json({ reference: updated, removed: target.id });
   });
@@ -615,7 +823,7 @@ function createApp(options = {}) {
   /* --------------------------- Prompt & Analysis ------------------------ */
 
   app.get('/api/references/:id/prompt', (req, res) => {
-    const ref = getRefOr404(req.params.id);
+    const ref = getRefOr404(req, req.params.id);
     const images = [];
     if (ref.thumbnail) images.push({ url: ref.thumbnail, label: '대표 썸네일', type: 'image' });
     for (const c of ref.captures || []) {
@@ -680,8 +888,9 @@ function createApp(options = {}) {
    * - overwrite: 사용자가 명시적으로 선택한 경우에만 덮어쓴다.
    * 변경 전에는 항상 이전 버전 스냅샷을 남겨 되돌릴 수 있게 한다.
    */
-  function applyAnalysisToRef({ refId, incoming, source, model, mode = 'empty', label }) {
-    const current = getRefOr404(refId);
+  function applyAnalysisToRef({ refId, vaultId, incoming, source, model, mode = 'empty', label }) {
+    const current = db.getRef(refId, vaultId);
+    if (!current) throw httpError(404, '레퍼런스를 찾을 수 없어요. 이미 삭제되었을 수 있어요.', 'NOT_FOUND');
     const applied = {};
     const suggestions = {};
     const kept = [];
@@ -702,13 +911,17 @@ function createApp(options = {}) {
     if (!appliedKeys.length) {
       return { reference: current, applied, suggestions, kept, revision: null };
     }
-    const revision = db.addRevision(refId, {
-      source,
-      label:
-        label ||
-        (source === 'ai' ? 'AI 분석 적용 전' : source === 'manual' ? '수동 정리 적용 전' : '변경 전'),
-      model: model || current.analysis_model || '',
-    });
+    const revision = db.addRevision(
+      refId,
+      {
+        source,
+        label:
+          label ||
+          (source === 'ai' ? 'AI 분석 적용 전' : source === 'manual' ? '수동 정리 적용 전' : '변경 전'),
+        model: model || current.analysis_model || '',
+      },
+      vaultId
+    );
     const patch = { ...applied };
     if (source === 'ai') {
       patch.analysis_mode = 'ai';
@@ -719,24 +932,25 @@ function createApp(options = {}) {
       patch.analysis_model = model || '직접 정리 (수동 모드)';
       patch.analyzed_at = new Date().toISOString();
     }
-    const updated = db.updateRef(refId, patch);
+    const updated = db.updateRef(refId, patch, vaultId);
     return { reference: updated, applied, suggestions, kept, revision };
   }
 
   app.post('/api/references/:id/analyze', async (req, res) => {
-    const ref = getRefOr404(req.params.id);
+    const ref = getRefOr404(req, req.params.id);
     const body = isPlainObject(req.body) ? req.body : {};
     const mode = body.mode === 'overwrite' ? 'overwrite' : 'empty';
     const result = await runAnalysis({ ref, configStore, mediaDir, oauthManager });
     const merge = applyAnalysisToRef({
       refId: ref.id,
+      vaultId: vaultIdOf(req),
       incoming: result.fields,
       source: 'ai',
       model: result.fields.analysis_model,
       mode,
       label: mode === 'overwrite' ? 'AI 재분석 전' : 'AI 자동 채움 전',
     });
-    const latest = getRefOr404(ref.id);
+    const latest = getRefOr404(req, ref.id);
     const lastAnalysis = {
       at: new Date().toISOString(),
       provider: result.provider,
@@ -749,7 +963,7 @@ function createApp(options = {}) {
       applied: Object.keys(merge.applied),
       kept: merge.kept,
     };
-    const updated = db.updateRef(ref.id, { meta: { ...latest.meta, lastAnalysis } });
+    const updated = db.updateRef(ref.id, { meta: { ...latest.meta, lastAnalysis } }, vaultIdOf(req));
     res.json({
       reference: updated,
       applied: merge.applied,
@@ -768,8 +982,9 @@ function createApp(options = {}) {
   });
 
   app.post('/api/references/:id/apply-analysis', (req, res) => {
-    const ref = getRefOr404(req.params.id);
+    const ref = getRefOr404(req, req.params.id);
     const body = isPlainObject(req.body) ? req.body : {};
+    assertFresh(ref, body.base_updated_at);
     const incoming = normalizeAnalysisIncoming(body);
     if (!Object.keys(incoming).length) {
       throw httpError(400, '적용할 분석 필드가 없어요.', 'VALIDATION_ERROR');
@@ -783,7 +998,7 @@ function createApp(options = {}) {
         ? '직접 정리 (수동 모드)'
         : ref.analysis_model || '';
     const label = typeof body.label === 'string' && body.label.trim() ? body.label.trim().slice(0, 120) : '';
-    const merge = applyAnalysisToRef({ refId: ref.id, incoming, source, model, mode, label });
+    const merge = applyAnalysisToRef({ refId: ref.id, vaultId: vaultIdOf(req), incoming, source, model, mode, label });
     res.json({
       reference: merge.reference,
       applied: merge.applied,
@@ -794,12 +1009,12 @@ function createApp(options = {}) {
   });
 
   app.get('/api/references/:id/revisions', (req, res) => {
-    const ref = getRefOr404(req.params.id);
+    const ref = getRefOr404(req, req.params.id);
     res.json({ revisions: db.listRevisions(ref.id) });
   });
 
   app.post('/api/references/:id/revisions/:revId/restore', (req, res) => {
-    const ref = getRefOr404(req.params.id);
+    const ref = getRefOr404(req, req.params.id);
     const revision = db.getRevision(ref.id, req.params.revId);
     if (!revision) throw httpError(404, '이전 버전을 찾을 수 없어요.', 'NOT_FOUND');
     const fields = revision.fields || {};
@@ -808,16 +1023,20 @@ function createApp(options = {}) {
     for (const field of ['keywords', 'why', 'prompt_directive', 'report']) {
       if (typeof fields[field] === 'string') incoming[field] = fields[field];
     }
-    const snapshot = db.addRevision(ref.id, {
-      source: 'restore',
-      label: '되돌리기 전',
-      model: ref.analysis_model || '',
-    });
+    const snapshot = db.addRevision(
+      ref.id,
+      {
+        source: 'restore',
+        label: '되돌리기 전',
+        model: ref.analysis_model || '',
+      },
+      vaultIdOf(req)
+    );
     const patch = { ...incoming };
     if (typeof fields.analysis_mode === 'string') patch.analysis_mode = fields.analysis_mode;
     if (typeof fields.analysis_model === 'string') patch.analysis_model = fields.analysis_model;
     if (typeof fields.analyzed_at === 'string') patch.analyzed_at = fields.analyzed_at;
-    const updated = db.updateRef(ref.id, patch);
+    const updated = db.updateRef(ref.id, patch, vaultIdOf(req));
     res.json({
       reference: updated,
       restored: revision.id,
@@ -829,16 +1048,38 @@ function createApp(options = {}) {
   /* ------------------------------ Settings ------------------------------ */
 
   app.get('/api/settings', (req, res) => {
-    res.json(configStore.getPublic());
+    const pub = configStore.getPublic();
+    if (serverMode) {
+      res.json({ ...pub, serverMode: true, limits, user: req.user, inviteOnly: true });
+      return;
+    }
+    res.json(pub);
   });
 
   app.put('/api/settings', (req, res) => {
-    const updated = configStore.update(isPlainObject(req.body) ? req.body : {});
-    res.json(updated);
+    if (serverMode && !req.user.isAdmin) {
+      throw httpError(403, '관리자만 설정을 바꿀 수 있어요.', 'FORBIDDEN');
+    }
+    const body = isPlainObject(req.body) ? req.body : {};
+    if (serverMode && body.providers && typeof body.providers === 'object') {
+      for (const src of Object.values(body.providers)) {
+        if (src && typeof src === 'object' && src.authType === 'oauth') {
+          throw httpError(400, '서버 모드에서는 OAuth 로그인 연결을 사용할 수 없어요. API 키를 사용해 주세요.', 'VALIDATION_ERROR');
+        }
+      }
+    }
+    const updated = configStore.update(body);
+    res.json(serverMode ? { ...updated, serverMode: true, limits, user: req.user, inviteOnly: true } : updated);
   });
 
   app.post('/api/settings/test', async (req, res) => {
+    if (serverMode && !req.user.isAdmin) {
+      throw httpError(403, '관리자만 연결을 테스트할 수 있어요.', 'FORBIDDEN');
+    }
     const body = isPlainObject(req.body) ? req.body : {};
+    if (serverMode && body.authType === 'oauth') {
+      throw httpError(400, '서버 모드에서는 OAuth 로그인 연결을 사용할 수 없어요. API 키를 사용해 주세요.', 'VALIDATION_ERROR');
+    }
     const raw = configStore.getRaw();
     const provider = typeof body.provider === 'string' ? body.provider : raw.provider;
     const result = await testConnection(
@@ -849,42 +1090,67 @@ function createApp(options = {}) {
         model: typeof body.model === 'string' ? body.model : '',
         baseUrl: body.baseUrl !== undefined ? body.baseUrl : undefined,
         oauthBaseUrl: body.oauthBaseUrl !== undefined ? body.oauthBaseUrl : undefined,
-        authType: body.authType === 'apiKey' || body.authType === 'oauth' ? body.authType : undefined,
+        authType:
+          serverMode
+            ? 'apiKey'
+            : body.authType === 'apiKey' || body.authType === 'oauth'
+            ? body.authType
+            : undefined,
       },
       oauthManager
     );
     res.json(result);
   });
 
+  /* ------------------------- Server auth admin API ---------------------- */
+
+  if (serverMode) {
+    app.post('/api/auth/logout', (req, res) => auth.logout(req, res));
+    app.get('/api/auth/invites', auth.requireAdmin, (req, res) => auth.listInvitesHandler(req, res));
+    app.post('/api/auth/invites', auth.requireAdmin, (req, res) => auth.createInviteHandler(req, res));
+    app.delete('/api/auth/invites/:id', auth.requireAdmin, (req, res) => auth.revokeInviteHandler(req, res));
+    app.get('/api/auth/users', auth.requireAdmin, (req, res) => auth.listUsersHandler(req, res));
+    app.post('/api/auth/users/:id/revoke', auth.requireAdmin, (req, res) => auth.revokeUserHandler(req, res));
+  }
+
   /* ------------------------------- OAuth -------------------------------- */
 
-  app.get('/api/oauth/status', async (req, res) => {
-    res.json(await oauthManager.getStatus());
-  });
+  if (serverMode) {
+    app.use('/api/oauth', (req, res) => {
+      res.status(403).json({
+        error: '서버 모드에서는 OAuth 로그인 연결을 사용할 수 없어요. API 키를 사용해 주세요.',
+        code: 'DISABLED_IN_SERVER_MODE',
+      });
+    });
+  } else {
+    app.get('/api/oauth/status', async (req, res) => {
+      res.json(await oauthManager.getStatus());
+    });
 
-  app.post('/api/oauth/:provider/login/start', async (req, res) => {
-    const result = await oauthManager.startLogin(req.params.provider);
-    res.json(result);
-  });
+    app.post('/api/oauth/:provider/login/start', async (req, res) => {
+      const result = await oauthManager.startLogin(req.params.provider);
+      res.json(result);
+    });
 
-  app.get('/api/oauth/:provider/login/:flowId', async (req, res) => {
-    const result = await oauthManager.pollLogin(req.params.provider, req.params.flowId);
-    res.json(result);
-  });
+    app.get('/api/oauth/:provider/login/:flowId', async (req, res) => {
+      const result = await oauthManager.pollLogin(req.params.provider, req.params.flowId);
+      res.json(result);
+    });
 
-  app.post('/api/oauth/:provider/login/:flowId/cancel', (req, res) => {
-    res.json(oauthManager.cancelLogin(req.params.provider, req.params.flowId));
-  });
+    app.post('/api/oauth/:provider/login/:flowId/cancel', (req, res) => {
+      res.json(oauthManager.cancelLogin(req.params.provider, req.params.flowId));
+    });
 
-  app.post('/api/oauth/:provider/import-cli', (req, res) => {
-    const result = oauthManager.importCli(req.params.provider);
-    res.json({ ok: true, ...result, settings: configStore.getPublic() });
-  });
+    app.post('/api/oauth/:provider/import-cli', (req, res) => {
+      const result = oauthManager.importCli(req.params.provider);
+      res.json({ ok: true, ...result, settings: configStore.getPublic() });
+    });
 
-  app.post('/api/oauth/:provider/logout', (req, res) => {
-    const result = oauthManager.logout(req.params.provider);
-    res.json({ ok: true, ...result, settings: configStore.getPublic() });
-  });
+    app.post('/api/oauth/:provider/logout', (req, res) => {
+      const result = oauthManager.logout(req.params.provider);
+      res.json({ ok: true, ...result, settings: configStore.getPublic() });
+    });
+  }
 
   /* --------------------------- Export & Backup -------------------------- */
 
@@ -929,31 +1195,49 @@ function createApp(options = {}) {
     res.send(toTsv(refs));
   });
 
-  app.get('/api/backup', (req, res) => {
-    const { buffer } = buildBackupZip({ db, configStore, mediaDir });
-    const stamp = stampForFile();
-    setDownloadHeaders(
-      res,
-      `RefPod_backup_${stamp}.zip`,
-      `RefPod_백업_${stamp}.zip`,
-      'application/zip'
-    );
-    res.send(buffer);
-  });
+  if (serverMode) {
+    app.get('/api/backup', (req, res) => {
+      res.status(403).json({
+        error: '서버 모드에서는 브라우저 ZIP 백업을 사용할 수 없어요. 서버 운영 백업을 사용해 주세요.',
+        code: 'DISABLED_IN_SERVER_MODE',
+      });
+    });
+    app.post('/api/restore', (req, res) => {
+      res.status(403).json({
+        error: '서버 모드에서는 브라우저 ZIP 복원을 사용할 수 없어요.',
+        code: 'DISABLED_IN_SERVER_MODE',
+      });
+    });
+  } else {
+    app.get('/api/backup', (req, res) => {
+      const { buffer } = buildBackupZip({ db, configStore, mediaDir });
+      const stamp = stampForFile();
+      setDownloadHeaders(
+        res,
+        `RefPod_backup_${stamp}.zip`,
+        `RefPod_백업_${stamp}.zip`,
+        'application/zip'
+      );
+      res.send(buffer);
+    });
 
-  const restoreUpload = multer({
-    storage: multer.memoryStorage(),
-    limits: { fileSize: 512 * 1024 * 1024, files: 1 },
-  });
+    const restoreUpload = multer({
+      storage: multer.memoryStorage(),
+      limits: { fileSize: 512 * 1024 * 1024, files: 1 },
+    });
 
-  app.post('/api/restore', restoreUpload.single('file'), (req, res) => {
-    if (!req.file) throw httpError(400, '복원할 ZIP 백업 파일을 선택해 주세요.', 'VALIDATION_ERROR');
-    const mode = req.query.mode === 'replace' ? 'replace' : 'merge';
-    const result = restoreBackupZip(req.file.buffer, { db, mediaDir, mode });
-    res.json({ ok: true, ...result });
-  });
+    app.post('/api/restore', restoreUpload.single('file'), (req, res) => {
+      if (!req.file) throw httpError(400, '복원할 ZIP 백업 파일을 선택해 주세요.', 'VALIDATION_ERROR');
+      const mode = req.query.mode === 'replace' ? 'replace' : 'merge';
+      const result = restoreBackupZip(req.file.buffer, { db, mediaDir, mode });
+      res.json({ ok: true, ...result });
+    });
+  }
 
   app.post('/api/system/open-folder', (req, res) => {
+    if (serverMode) {
+      throw httpError(403, '서버 모드에서는 저장 폴더를 열 수 없어요.', 'DISABLED_IN_SERVER_MODE');
+    }
     try {
       let cmd;
       let args;
@@ -982,17 +1266,46 @@ function createApp(options = {}) {
     res.status(404).json({ error: 'API 경로를 찾을 수 없어요.', code: 'NOT_FOUND' });
   });
 
-  app.use(
-    '/media',
-    express.static(mediaDir, {
-      fallthrough: true,
-      maxAge: '1h',
-      setHeaders(res) {
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.setHeader('Accept-Ranges', 'bytes');
-      },
-    })
-  );
+  if (serverMode) {
+    // 보관함 소유권을 확인한 뒤에만 미디어를 제공한다(Range 요청 지원 포함).
+    app.get('/media/:name', (req, res, next) => {
+      const name = String(req.params.name || '');
+      if (!/^[A-Za-z0-9._-]+$/.test(name) || name.includes('..')) {
+        res.status(404).json({ error: '파일을 찾을 수 없어요.', code: 'NOT_FOUND' });
+        return;
+      }
+      const owner = db.findMediaVault(name);
+      if (!owner || owner !== req.user.id) {
+        res.status(404).json({ error: '파일을 찾을 수 없어요.', code: 'NOT_FOUND' });
+        return;
+      }
+      const filePath = mediaUrlToFilePath('/media/' + name, mediaDir);
+      if (!filePath || !fs.existsSync(filePath)) {
+        res.status(404).json({ error: '파일을 찾을 수 없어요.', code: 'NOT_FOUND' });
+        return;
+      }
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.sendFile(filePath, { dotfiles: 'allow', acceptRanges: true, cacheControl: false }, (err) => {
+        if (err && !res.headersSent) next(err);
+      });
+    });
+    app.use('/media', (req, res) => {
+      res.status(404).json({ error: '파일을 찾을 수 없어요.', code: 'NOT_FOUND' });
+    });
+  } else {
+    app.use(
+      '/media',
+      express.static(mediaDir, {
+        fallthrough: true,
+        maxAge: '1h',
+        setHeaders(res) {
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Accept-Ranges', 'bytes');
+        },
+      })
+    );
+  }
 
   app.use(express.static(PUBLIC_DIR, { index: 'index.html', maxAge: 0, etag: true }));
 
@@ -1026,7 +1339,9 @@ function createApp(options = {}) {
       status = 400;
       code = err.code;
       if (err.code === 'LIMIT_FILE_SIZE') {
-        message = '파일 크기가 허용 한도(영상 400MB, 백업 512MB)를 초과했어요.';
+        message = serverMode
+          ? `파일 크기가 서버 한도(${formatMiB(limits.maxRequestBytes)})를 초과했어요.`
+          : '파일 크기가 허용 한도(영상 400MB, 백업 512MB)를 초과했어요.';
       } else if (err.code === 'LIMIT_FILE_COUNT') {
         message = '한 번에 추가할 수 있는 파일 개수를 초과했어요. (최대 12개)';
       } else {
@@ -1050,14 +1365,27 @@ function createApp(options = {}) {
 
     const payload = { error: message, code };
     if (err instanceof LLMError && err.detail) payload.detail = err.detail;
+    if (err.data && typeof err.data === 'object') {
+      for (const [k, v] of Object.entries(err.data)) {
+        if (!(k in payload)) payload[k] = v;
+      }
+    }
     res.status(status).json(payload);
   });
+
+  if (serverMode) {
+    // 이전 실행에서 미리보기 준비가 pending으로 남은 항목을 재개한다.
+    resumePendingFetches();
+  }
 
   return {
     app,
     db,
     configStore,
     oauthManager,
+    auth,
+    mode: serverMode ? 'server' : 'local',
+    limits,
     dataDir,
     mediaDir,
     close() {

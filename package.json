@@ -7,7 +7,7 @@
   "scripts": {
     "start": "node --disable-warning=ExperimentalWarning server/index.js",
     "seed-media": "node scripts/generate-seed-media.js",
-    "test": "node --disable-warning=ExperimentalWarning --test tests/api.test.js",
+    "test": "node --disable-warning=ExperimentalWarning --test tests/api.test.js tests/server-mode.test.js",
     "test:ui": "node --disable-warning=ExperimentalWarning tests/e2e.js"
   },
   "engines": {

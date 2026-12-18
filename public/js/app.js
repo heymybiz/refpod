@@ -44,6 +44,10 @@ const state = {
   exportScope: 'all',
   dragDepth: 0,
   pendingSheetRefresh: false,
+  serverMode: false,
+  authInfo: null,
+  user: null,
+  limits: null,
 };
 
 let detailSaveChain = Promise.resolve();
@@ -159,17 +163,37 @@ function findRef(id) {
 
 async function api(path, options = {}) {
   const { method = 'GET', body, formData } = options;
-  const init = { method, headers: {} };
+  const init = { method, headers: { 'X-RefPod-CSRF': '1' } };
+  let payload = body;
+  // 서버 모드: 레퍼런스 수정 시 마지막으로 알고 있는 updated_at을 함께 보내 동시 수정(409)을 감지한다.
+  if (
+    state.serverMode &&
+    method === 'PATCH' &&
+    /^\/api\/references\/\d+$/.test(path) &&
+    body &&
+    typeof body === 'object' &&
+    !formData &&
+    !('base_updated_at' in body)
+  ) {
+    const id = Number(/^\/api\/references\/(\d+)$/.exec(path)[1]);
+    const ref =
+      findRef(id) || (state.detail && state.detail.ref && state.detail.ref.id === id ? state.detail.ref : null);
+    if (ref && ref.updated_at) payload = { ...body, base_updated_at: ref.updated_at };
+  }
   if (formData) init.body = formData;
-  else if (body !== undefined) {
+  else if (payload !== undefined) {
     init.headers['Content-Type'] = 'application/json';
-    init.body = JSON.stringify(body);
+    init.body = JSON.stringify(payload);
   }
   let res;
   try {
     res = await fetch(path, init);
   } catch {
-    const err = new Error('로컬 RefPod 서버에 연결하지 못했어요. 서버가 실행 중인지 확인해 주세요.');
+    const err = new Error(
+      state.serverMode
+        ? 'RefPod 서버에 연결하지 못했어요. 네트워크 연결을 확인해 주세요.'
+        : '로컬 RefPod 서버에 연결하지 못했어요. 서버가 실행 중인지 확인해 주세요.'
+    );
     err.code = 'NETWORK_ERROR';
     throw err;
   }
@@ -189,9 +213,55 @@ async function api(path, options = {}) {
     err.code = data && data.code;
     err.status = res.status;
     err.detail = data && data.detail;
+    err.data = data;
+    if (res.status === 401 && state.serverMode) {
+      showAuthGate({
+        authenticated: false,
+        oidcConfigured: Boolean(state.authInfo && state.authInfo.oidcConfigured),
+        message: '로그인이 만료됐어요. 다시 로그인해 주세요.',
+      });
+    }
+    if (res.status === 409) {
+      loadReferences({ silent: true }).catch(() => {});
+    }
     throw err;
   }
   return data;
+}
+
+function uploadSelectionError(files) {
+  const list = Array.from(files || []);
+  const limits = state.limits || (state.settings && state.settings.limits) || null;
+  if (limits && limits.maxRequestBytes) {
+    const total = list.reduce((sum, f) => sum + (Number(f.size) || 0), 0);
+    if (total > limits.maxRequestBytes - 1024 * 1024) {
+      return `선택한 파일의 총 크기(${formatBytes(total)})가 서버 요청 한도(${formatBytes(limits.maxRequestBytes)})를 초과해요. 파일을 나눠서 올려 주세요.`;
+    }
+    if (limits.mediaQuotaBytes && state.health && state.health.counts) {
+      const used = Number(state.health.counts.mediaBytes) || 0;
+      if (used + total > limits.mediaQuotaBytes) {
+        return `저장 공간 한도(${formatBytes(limits.mediaQuotaBytes)})가 부족해요. 사용 중 ${formatBytes(used)} · 남은 공간 ${formatBytes(Math.max(0, limits.mediaQuotaBytes - used))}.`;
+      }
+    }
+    const maxSingle = Math.min(MAX_UPLOAD_MB * 1024 * 1024, limits.maxRequestBytes);
+    const tooBig = list.find((f) => f.size > maxSingle);
+    if (tooBig) {
+      return `“${tooBig.name}” 파일이 너무 커요. 서버 모드에서는 한 번에 최대 ${formatBytes(limits.maxRequestBytes)}까지 올릴 수 있어요.`;
+    }
+    return '';
+  }
+  const tooBig = list.find((f) => f.size > MAX_UPLOAD_MB * 1024 * 1024);
+  if (tooBig) return `“${tooBig.name}” 파일이 너무 커요. 한 파일당 최대 ${MAX_UPLOAD_MB}MB까지 추가할 수 있어요.`;
+  return '';
+}
+
+function refreshHealthQuietly() {
+  if (!state.serverMode) return;
+  api('/api/health')
+    .then((health) => {
+      state.health = health;
+    })
+    .catch(() => {});
 }
 
 async function copyText(text) {
@@ -1051,9 +1121,9 @@ async function createLocalFromFiles(files, { source = 'files' } = {}) {
     toast('지원하는 이미지(PNG·JPG·WEBP·GIF)나 영상(MP4·MOV·WEBM) 파일을 추가해 주세요.', 'error');
     return;
   }
-  const tooBig = valid.find((f) => f.size > MAX_UPLOAD_MB * 1024 * 1024);
-  if (tooBig) {
-    toast(`“${tooBig.name}” 파일이 너무 커요. 한 파일당 최대 ${MAX_UPLOAD_MB}MB까지 추가할 수 있어요.`, 'error');
+  const sizeErr = uploadSelectionError(valid);
+  if (sizeErr) {
+    toast(sizeErr, 'error');
     return;
   }
   state.quickBusy = true;
@@ -1069,6 +1139,7 @@ async function createLocalFromFiles(files, { source = 'files' } = {}) {
     appendPreparedFiles(form, prepared);
     const up = await api(`/api/references/${created.id}/media`, { method: 'POST', formData: form });
     applyUpdatedRef(up.reference);
+    refreshHealthQuietly();
     await loadReferences({ silent: true });
     await openDetail(up.reference.id);
     if (source === 'paste') toast('붙여넣은 이미지를 새 레퍼런스로 저장했어요.', 'success');
@@ -2361,9 +2432,9 @@ async function uploadFilesToCurrent(files, { source = 'files', keepStage = false
     toast('지원하는 이미지(PNG·JPG·WEBP·GIF)나 영상(MP4·MOV·WEBM) 파일을 추가해 주세요.', 'error');
     return;
   }
-  const tooBig = valid.find((f) => f.size > MAX_UPLOAD_MB * 1024 * 1024);
-  if (tooBig) {
-    toast(`“${tooBig.name}” 파일이 너무 커요. 한 파일당 최대 ${MAX_UPLOAD_MB}MB까지 추가할 수 있어요.`, 'error');
+  const sizeErr = uploadSelectionError(valid);
+  if (sizeErr) {
+    toast(sizeErr, 'error');
     return;
   }
   d.uploading = true;
@@ -2381,6 +2452,7 @@ async function uploadFilesToCurrent(files, { source = 'files', keepStage = false
     d.uploading = false;
     d.videoError = '';
     applyUpdatedRef(res.reference);
+    refreshHealthQuietly();
     setSaveState('saved');
     if (state.detail !== d) {
       scheduleQuietRefresh();
@@ -2723,7 +2795,8 @@ function confirmModalHtml() {
 /* -------------------------------- Settings ------------------------------- */
 
 function openSettingsModal() {
-  Promise.all([api('/api/settings'), api('/api/health'), api('/api/oauth/status').catch(() => null)])
+  const oauthStatusReq = state.serverMode ? Promise.resolve(null) : api('/api/oauth/status').catch(() => null);
+  Promise.all([api('/api/settings'), api('/api/health'), oauthStatusReq])
     .then(([settings, health, oauthStatus]) => {
       state.settings = settings;
       state.health = health;
@@ -2921,6 +2994,7 @@ function keyStatusHtml(p) {
 function settingsModalHtml() {
   const m = state.modal;
   const d = m.draft;
+  const serverMode = Boolean(state.serverMode);
   const health = m.health || state.health || {};
   const activeKey = m.activeProvider;
   const p = d.providers[activeKey];
@@ -2965,11 +3039,11 @@ function settingsModalHtml() {
       (key) =>
         `<button type="button" class="provider-tab ${key === activeKey ? 'active' : ''}" data-maction="provider-tab" data-provider="${key}">${escapeHtml(PROVIDER_META[key].short)}</button>`
     ).join('');
-    const isOAuth = p.authType === 'oauth';
+    const isOAuth = !serverMode && p.authType === 'oauth';
     const modelList = isOAuth ? p.oauthModels || [] : meta.models;
     const datalist = modelList.map((mod) => `<option value="${escapeHtml(mod)}"></option>`).join('');
     const modelPlaceholder = isOAuth ? p.oauthDefaultModel || p.defaultModel : p.defaultModel;
-    const authToggle = p.oauthSupported
+    const authToggle = !serverMode && p.oauthSupported
       ? `<div class="auth-toggle" role="tablist" aria-label="연결 방식">
           <button type="button" class="auth-tab ${isOAuth ? 'active' : ''}" data-maction="auth-type" data-auth="oauth">OAuth 로그인</button>
           <button type="button" class="auth-tab ${!isOAuth ? 'active' : ''}" data-maction="auth-type" data-auth="apiKey">API 키</button>
@@ -3005,13 +3079,19 @@ function settingsModalHtml() {
           }</p>
         </details>`;
     const testHint = isOAuth ? '현재 OAuth 연결과 모델로 가볍게 응답을 확인해요.' : '현재 입력값으로 가볍게 응답을 확인해요.';
-    const securityText = isOAuth
+    const securityText = serverMode
+      ? 'API 키는 서버 보관함의 <b>config.json</b>에만 저장되며(관리자만 변경 가능), 화면·내보내기 파일에 포함되지 않아요.'
+      : isOAuth
       ? 'OAuth 토큰은 이 PC의 <b>data/config.json</b>에만 저장되며, 화면·내보내기 파일·ZIP 백업에 포함되지 않아요.'
       : 'API 키는 이 PC의 <b>data/config.json</b>에만 저장되며, 화면·내보내기 파일·ZIP 백업에 포함되지 않아요.';
     aiSection = `
       <section class="settings-section">
         <h4 class="section-title"><span class="section-ic">${icon('key')}</span> AI 연결</h4>
-        <p class="section-desc">API 키 없이 계정 OAuth 로그인으로 연결하거나, API 키를 직접 입력할 수 있어요. 멀티모달(비전)을 지원하는 모델을 선택하세요.</p>
+        <p class="section-desc">${
+          serverMode
+            ? '서버 모드에서는 API 키 방식만 지원해요. 멀티모달(비전)을 지원하는 모델을 선택하세요. (관리자만 변경 가능)'
+            : 'API 키 없이 계정 OAuth 로그인으로 연결하거나, API 키를 직접 입력할 수 있어요. 멀티모달(비전)을 지원하는 모델을 선택하세요.'
+        }</p>
         <div class="provider-tabs" role="tablist" aria-label="AI 제공사">${providerTabs}</div>
         ${authToggle}
         <div class="field">
@@ -3030,7 +3110,35 @@ function settingsModalHtml() {
       </section>`;
   }
 
-  const storageSection = `
+  const storageSection = serverMode
+    ? (() => {
+        const limits = state.limits || {};
+        const usedBytes = health.counts ? Number(health.counts.mediaBytes) || 0 : 0;
+        const quotaBytes = Number(limits.mediaQuotaBytes) || 0;
+        const pct = quotaBytes > 0 ? Math.min(100, Math.round((usedBytes / quotaBytes) * 100)) : 0;
+        const warn = quotaBytes > 0 && usedBytes >= (Number(limits.mediaWarnBytes) || quotaBytes);
+        return `
+    <section class="settings-section">
+      <h4 class="section-title"><span class="section-ic">${icon('database')}</span> 서버 보관함 &amp; 한도</h4>
+      <div class="path-row">
+        <div class="path-box" id="dataPathBox">${escapeHtml(state.user ? state.user.email : '')} · 내 보관함</div>
+      </div>
+      <div class="storage-stats">
+        <span class="stat-chip">레퍼런스 <b>${health.counts ? health.counts.references : '—'}</b></span>
+        <span class="stat-chip">미디어 파일 <b>${health.counts ? health.counts.mediaFiles : '—'}</b></span>
+        <span class="stat-chip">미디어 용량 <b>${formatBytes(usedBytes)}${quotaBytes ? ` / ${formatBytes(quotaBytes)}` : ''}</b> (${pct}%)</span>
+        <span class="stat-chip">분석 리포트 <b>${health.counts ? health.counts.analyzed : '—'}</b></span>
+      </div>
+      ${
+        warn
+          ? `<div class="callout info" style="margin-top:10px">${icon('alert')}<div class="callout-body">미디어 저장 공간이 한도의 ${pct}%를 사용 중이에요. 한도에 도달하면 기존 자료는 그대로 유지되고 새 업로드만 막혀요.</div></div>`
+          : ''
+      }
+      <div class="callout info" style="margin-top:10px">${icon('shield')}<div class="callout-body">서버 모드에서는 브라우저 ZIP 백업·복원과 저장 폴더 열기가 비활성화돼요. 한 번 업로드 요청은 최대 <b>${formatBytes(Number(limits.maxRequestBytes) || 0)}</b>, 미디어 저장은 <b>${formatBytes(quotaBytes)}</b>까지 허용돼요.${state.user && state.user.isAdmin ? ' 초대·계정 관리는 서버 운영 API를 사용해 주세요.' : ''}</div></div>
+      <p class="field-hint">모든 입력은 서버 보관함 SQLite에 즉시 자동 저장되며, 내 보관함의 자료는 다른 계정과 분리되어 있어요.</p>
+    </section>`;
+      })()
+    : `
     <section class="settings-section">
       <h4 class="section-title"><span class="section-ic">${icon('database')}</span> 저장 공간 &amp; 백업</h4>
       <div class="path-row">
@@ -3130,7 +3238,8 @@ function settingsPayload() {
       baseUrl: String(p.baseUrl || '').trim(),
       oauthBaseUrl: String(p.oauthBaseUrl || '').trim(),
     };
-    if (p.oauthSupported) item.authType = p.authType === 'oauth' ? 'oauth' : 'apiKey';
+    if (state.serverMode) item.authType = 'apiKey';
+    else if (p.oauthSupported) item.authType = p.authType === 'oauth' ? 'oauth' : 'apiKey';
     if (p.clearKey) item.clearKey = true;
     if (String(p.apiKey || '').trim()) item.apiKey = p.apiKey.trim();
     payload.providers[key] = item;
@@ -3366,6 +3475,10 @@ async function saveSettings() {
 
 function openRestoreModal(file) {
   if (!file) return;
+  if (state.serverMode) {
+    toast('서버 모드에서는 브라우저 ZIP 복원을 사용할 수 없어요.', 'info', 2400);
+    return;
+  }
   if (!/\.zip$/i.test(file.name || '')) {
     toast('ZIP 백업 파일(.zip)만 복원할 수 있어요.', 'error');
     return;
@@ -3538,6 +3651,10 @@ function setExportMenu(open) {
 
 async function handleExport(type) {
   setExportMenu(false);
+  if (state.serverMode && (type === 'backup' || type === 'restore')) {
+    toast('서버 모드에서는 브라우저 ZIP 백업·복원을 사용할 수 없어요.', 'info', 2400);
+    return;
+  }
   if (type === 'xlsx') {
     await downloadFrom(
       `/api/export/xlsx?${exportScopeQuery()}`,
@@ -4224,11 +4341,126 @@ function bindGlobalEvents() {
    Boot
    ========================================================================== */
 
+/* ==========================================================================
+   Server mode · Auth gate
+   ========================================================================== */
+
+const AUTH_GATE_MESSAGES = {
+  denied: 'Google 로그인이 취소됐어요. 다시 시도해 주세요.',
+  state: '로그인 요청이 만료됐어요. 다시 시도해 주세요.',
+  exchange: 'Google 로그인 확인에 실패했어요. 잠시 후 다시 시도해 주세요.',
+  unverified: '이메일이 확인된 Google 계정만 로그인할 수 있어요.',
+  invited: '초대된 이메일 계정이 아니에요. 운영자에게 초대를 요청해 주세요.',
+  revoked: '이 계정의 접근이 회수됐어요. 운영자에게 문의해 주세요.',
+};
+
+function showAuthGate(info = {}) {
+  const gate = $('#authGate');
+  const appEl = $('#app');
+  if (!gate) return;
+  const params = new URLSearchParams(location.search);
+  const authParam = params.get('auth') || '';
+  const inviteParam = params.get('invite') || '';
+  if (inviteParam) {
+    try {
+      sessionStorage.setItem('refpod-invite', inviteParam);
+    } catch {
+      // ignore storage failures
+    }
+  }
+  let invite = inviteParam;
+  if (!invite) {
+    try {
+      invite = sessionStorage.getItem('refpod-invite') || '';
+    } catch {
+      invite = '';
+    }
+  }
+  const msgEl = $('#authGateMsg');
+  if (msgEl) {
+    msgEl.textContent = info.message || AUTH_GATE_MESSAGES[authParam] || '초대된 Google 계정으로 로그인해 주세요.';
+  }
+  const btn = $('#authGoogleBtn');
+  const note = $('#authGateNote');
+  if (info.oidcConfigured === false) {
+    if (btn) {
+      btn.classList.add('disabled');
+      btn.setAttribute('aria-disabled', 'true');
+      btn.removeAttribute('href');
+    }
+    if (note) note.textContent = '서버에 Google 로그인(CLIENT_ID/SECRET)이 아직 설정되지 않았어요. 운영자 설정 후 다시 시도해 주세요.';
+  } else {
+    if (btn) {
+      btn.classList.remove('disabled');
+      btn.removeAttribute('aria-disabled');
+      btn.setAttribute('href', '/api/auth/google/start' + (invite ? `?invite=${encodeURIComponent(invite)}` : ''));
+    }
+    if (note) note.textContent = '';
+  }
+  gate.hidden = false;
+  if (appEl) appEl.hidden = true;
+}
+
+function applyServerModeUi(auth) {
+  const chip = $('#userChip');
+  if (chip && auth.user) {
+    chip.textContent = auth.user.email || '';
+    chip.title = auth.user.name ? `${auth.user.name} · ${auth.user.email}` : auth.user.email || '';
+    chip.hidden = false;
+  }
+  const logout = $('#logoutBtn');
+  if (logout) {
+    logout.hidden = false;
+    logout.addEventListener('click', logoutServer);
+  }
+  $$('[data-server-hide]').forEach((el) => {
+    el.hidden = true;
+  });
+}
+
+async function logoutServer() {
+  try {
+    await api('/api/auth/logout', { method: 'POST' });
+  } catch {
+    // ignore logout errors and reload anyway
+  }
+  try {
+    sessionStorage.removeItem('refpod-invite');
+  } catch {
+    // ignore
+  }
+  location.href = '/';
+}
+
 async function init() {
   applyTheme(getTheme());
   bindGlobalEvents();
   renderSkeletons();
   try {
+    const auth = await api('/api/auth/me').catch(() => null);
+    if (auth && auth.mode === 'server') {
+      state.serverMode = true;
+      state.authInfo = auth;
+      state.limits = auth.limits || null;
+      if (!auth.authenticated) {
+        showAuthGate(auth);
+        return;
+      }
+      state.user = auth.user;
+      try {
+        sessionStorage.removeItem('refpod-invite');
+      } catch {
+        // ignore
+      }
+      applyServerModeUi(auth);
+      const [settings, health] = await Promise.all([api('/api/settings'), api('/api/health')]);
+      state.settings = settings;
+      state.health = health;
+      if (settings && settings.limits) state.limits = settings.limits;
+      updateModePill();
+      await loadReferences({ initial: true });
+      return;
+    }
     const [settings, health] = await Promise.all([api('/api/settings'), api('/api/health')]);
     state.settings = settings;
     state.health = health;

@@ -3,6 +3,8 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { isServerMode } = require('./settings');
+const { safeFetch } = require('./ssrf');
 
 const IMAGE_EXT_MIME = {
   '.png': 'image/png',
@@ -109,6 +111,15 @@ function getMediaStats(mediaDir) {
 }
 
 function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
+  // 서버 모드에서는 SSRF 가드를 거쳐 아웃바운드 요청을 보낸다.
+  if (isServerMode()) {
+    const { headers = {}, maxBytes } = options || {};
+    return safeFetch(url, {
+      headers,
+      timeoutMs,
+      ...(maxBytes ? { maxBytes } : {}),
+    });
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   return fetch(url, { ...options, signal: controller.signal, redirect: 'follow' }).finally(() =>

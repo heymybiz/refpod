@@ -60,6 +60,19 @@
     </defs>
   </svg>
 
+  <div id="authGate" class="auth-gate" hidden>
+    <div class="auth-card">
+      <div class="auth-brand">
+        <span class="brand-mark"><svg class="icon"><use href="#i-logo"></use></svg></span>
+        <span class="brand-word">Ref<span>Pod</span></span>
+      </div>
+      <h2>비공개 RefPod</h2>
+      <p id="authGateMsg">초대된 Google 계정으로 로그인해 주세요.</p>
+      <a class="btn btn-primary auth-btn" id="authGoogleBtn" href="/api/auth/google/start">Google 계정으로 로그인</a>
+      <p class="auth-note" id="authGateNote"></p>
+    </div>
+  </div>
+
   <div id="app">
     <header class="topbar">
       <div class="topbar-inner">
@@ -97,18 +110,20 @@
                 <span class="export-ic"><svg class="icon"><use href="#i-clipboard"></use></svg></span>
                 <span><b>Google Sheets용 TSV 복사</b><small>탭 구분 · 시트에 Ctrl+V로 붙여넣기</small></span>
               </button>
-              <div class="export-sep"></div>
-              <div class="export-menu-label">백업 · 복원</div>
-              <button type="button" class="export-item" data-export="backup">
+              <div class="export-sep" data-server-hide></div>
+              <div class="export-menu-label" data-server-hide>백업 · 복원</div>
+              <button type="button" class="export-item" data-export="backup" data-server-hide>
                 <span class="export-ic"><svg class="icon"><use href="#i-download"></use></svg></span>
                 <span><b>전체 백업 (.zip)</b><small>데이터 + 미디어 파일 (항상 전체)</small></span>
               </button>
-              <button type="button" class="export-item" data-export="restore">
+              <button type="button" class="export-item" data-export="restore" data-server-hide>
                 <span class="export-ic"><svg class="icon"><use href="#i-upload"></use></svg></span>
                 <span><b>백업 복원 (.zip)</b><small>안전하게 검증 후 반영 · 추가(중복 포함) 또는 전체 교체</small></span>
               </button>
             </div>
           </div>
+          <span class="user-chip" id="userChip" hidden></span>
+          <button class="btn btn-outline topbar-btn" id="logoutBtn" type="button" hidden>로그아웃</button>
           <button class="icon-btn topbar-icon" id="themeToggle" type="button" title="다크 모드 전환" aria-label="다크 모드 전환">
             <svg class="icon"><use id="themeIconUse" href="#i-moon"></use></svg>
           </button>

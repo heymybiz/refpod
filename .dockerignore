@@ -1,0 +1,15 @@
+node_modules
+data
+tests
+docs
+scripts
+.git
+.gitignore
+.workbuddy-ai
+.devcontainer
+*.md
+*.log
+*.bat
+Dockerfile
+.dockerignore
+tests/.tmp

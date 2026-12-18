@@ -2,11 +2,13 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { SOURCE_KEYS, parseYouTubeId } = require('./sources');
 const { AXES } = require('./prompt');
 
 const JSON_FIELDS = ['captures', 'axes', 'tags', 'meta'];
+const SCHEMA_VERSION = 1;
 const UPDATABLE_FIELDS = [
   'source',
   'url',
@@ -79,9 +81,25 @@ function createDatabase(dataDir) {
   const db = new DatabaseSync(dbPath);
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA synchronous = NORMAL;');
+
+  const existingVersion = Number(db.prepare('PRAGMA user_version').get().user_version) || 0;
+  if (existingVersion > SCHEMA_VERSION) {
+    try {
+      db.close();
+    } catch {
+      // ignore
+    }
+    const err = new Error(
+      `데이터베이스 스키마 버전(${existingVersion})이 현재 앱(${SCHEMA_VERSION})보다 최신이에요. 데이터를 보호하기 위해 열지 않습니다.`
+    );
+    err.code = 'SCHEMA_TOO_NEW';
+    throw err;
+  }
+
   db.exec(`
     CREATE TABLE IF NOT EXISTS refs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      vault_id TEXT NOT NULL DEFAULT 'local',
       source TEXT NOT NULL DEFAULT 'other',
       url TEXT NOT NULL DEFAULT '',
       title TEXT NOT NULL DEFAULT '',
@@ -102,7 +120,6 @@ function createDatabase(dataDir) {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
-    CREATE INDEX IF NOT EXISTS idx_refs_created ON refs(created_at);
     CREATE TABLE IF NOT EXISTS app_meta (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -116,26 +133,78 @@ function createDatabase(dataDir) {
       model TEXT NOT NULL DEFAULT '',
       fields TEXT NOT NULL DEFAULT '{}'
     );
-    CREATE INDEX IF NOT EXISTS idx_ref_revisions_ref ON ref_revisions(ref_id, id DESC);
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      name TEXT NOT NULL DEFAULT '',
+      picture TEXT NOT NULL DEFAULT '',
+      is_admin INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      last_login_at TEXT NOT NULL DEFAULT '',
+      revoked_at TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS invites (
+      id TEXT PRIMARY KEY,
+      email TEXT NOT NULL COLLATE NOCASE,
+      token_hash TEXT NOT NULL DEFAULT '',
+      created_by TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      used_at TEXT NOT NULL DEFAULT '',
+      used_by TEXT NOT NULL DEFAULT '',
+      revoked_at TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS sessions (
+      id_hash TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL DEFAULT ''
+    );
   `);
 
-  const baseSelect =
-    'SELECT r.*, (SELECT COUNT(*) FROM refs r2 WHERE r2.id <= r.id) AS no FROM refs r';
+  // 기존 로컬 DB(vault_id 없음) 마이그레이션
+  const refColumns = db.prepare('PRAGMA table_info(refs)').all().map((r) => r.name);
+  if (!refColumns.includes('vault_id')) {
+    db.exec("ALTER TABLE refs ADD COLUMN vault_id TEXT NOT NULL DEFAULT 'local'");
+  }
 
-  function getRef(id) {
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_refs_created ON refs(created_at);
+    CREATE INDEX IF NOT EXISTS idx_refs_vault ON refs(vault_id, id);
+    CREATE INDEX IF NOT EXISTS idx_ref_revisions_ref ON ref_revisions(ref_id, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_invites_email ON invites(email);
+    CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+  `);
+
+  if (existingVersion < SCHEMA_VERSION) {
+    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+  }
+
+  const baseSelect =
+    'SELECT r.*, (SELECT COUNT(*) FROM refs r2 WHERE r2.vault_id = r.vault_id AND r2.id <= r.id) AS no FROM refs r';
+
+  function getRef(id, vaultId) {
     const numId = Number(id);
     if (!Number.isInteger(numId) || numId <= 0) return null;
+    if (vaultId !== undefined && vaultId !== null) {
+      const row = db.prepare(baseSelect + ' WHERE r.id = ? AND r.vault_id = ?').get(numId, String(vaultId));
+      return mapRef(row);
+    }
     const row = db.prepare(baseSelect + ' WHERE r.id = ?').get(numId);
     return mapRef(row);
   }
 
-  function getFacets() {
+  function getFacets(vaultId) {
     const sources = Object.fromEntries(SOURCE_KEYS.map((k) => [k, 0]));
     const axes = Object.fromEntries(AXES.map((a) => [a.key, 0]));
     let total = 0;
     let favorites = 0;
     let analyzed = 0;
-    const rows = db.prepare('SELECT source, axes, favorite, report FROM refs').all();
+    const scoped = vaultId !== undefined && vaultId !== null;
+    const rows = scoped
+      ? db.prepare('SELECT source, axes, favorite, report FROM refs WHERE vault_id = ?').all(String(vaultId))
+      : db.prepare('SELECT source, axes, favorite, report FROM refs').all();
     for (const row of rows) {
       total += 1;
       if (row.favorite) favorites += 1;
@@ -152,9 +221,13 @@ function createDatabase(dataDir) {
     return { total, favorites, analyzed, sources, axes };
   }
 
-  function listRefs(filters = {}) {
+  function listRefs(filters = {}, vaultId) {
     const where = [];
     const params = [];
+    if (vaultId !== undefined && vaultId !== null) {
+      where.push('r.vault_id = ?');
+      params.push(String(vaultId));
+    }
     const search = String(filters.search || '').trim();
     if (search) {
       // 여러 단어는 AND 조건: 모든 단어가 어느 한 필드에라도 포함되어야 함.
@@ -222,16 +295,23 @@ function createDatabase(dataDir) {
       ' ORDER BY ' +
       order;
     const rows = db.prepare(sql).all(...params);
-    return { items: rows.map(mapRef), facets: getFacets() };
+    return { items: rows.map(mapRef), facets: getFacets(vaultId) };
   }
 
-  function listAllRefs() {
+  function listAllRefs(vaultId) {
+    if (vaultId !== undefined && vaultId !== null) {
+      return db
+        .prepare(baseSelect + ' WHERE r.vault_id = ? ORDER BY r.id ASC')
+        .all(String(vaultId))
+        .map(mapRef);
+    }
     return db.prepare(baseSelect + ' ORDER BY r.id ASC').all().map(mapRef);
   }
 
   function normalizeInsertData(data = {}) {
     const now = nowIso();
     return {
+      vault_id: typeof data.vault_id === 'string' && data.vault_id ? data.vault_id : 'local',
       source: SOURCE_KEYS.includes(data.source) ? data.source : 'other',
       url: typeof data.url === 'string' ? data.url : '',
       title: typeof data.title === 'string' ? data.title : '',
@@ -254,17 +334,19 @@ function createDatabase(dataDir) {
     };
   }
 
-  function createRef(data = {}) {
+  function createRef(data = {}, vaultId) {
     const d = normalizeInsertData(data);
+    if (vaultId !== undefined && vaultId !== null) d.vault_id = String(vaultId);
     const info = db
       .prepare(
         `INSERT INTO refs (
-          source, url, title, thumbnail, captures, axes, keywords, why, prompt_directive,
+          vault_id, source, url, title, thumbnail, captures, axes, keywords, why, prompt_directive,
           report, memo, tags, favorite, analysis_mode, analysis_model, analyzed_at, meta,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
+        d.vault_id,
         d.source,
         d.url,
         d.title,
@@ -285,12 +367,12 @@ function createDatabase(dataDir) {
         d.created_at,
         d.updated_at
       );
-    return getRef(Number(info.lastInsertRowid));
+    return getRef(Number(info.lastInsertRowid), vaultId);
   }
 
-  function updateRef(id, patch = {}) {
+  function updateRef(id, patch = {}, vaultId) {
     const numId = Number(id);
-    const existing = getRef(numId);
+    const existing = getRef(numId, vaultId);
     if (!existing) return null;
     const sets = [];
     const params = [];
@@ -311,14 +393,23 @@ function createDatabase(dataDir) {
     sets.push('updated_at = ?');
     params.push(nowIso());
     params.push(numId);
-    db.prepare(`UPDATE refs SET ${sets.join(', ')} WHERE id = ?`).run(...params);
-    return getRef(numId);
+    if (vaultId !== undefined && vaultId !== null) {
+      params.push(String(vaultId));
+      db.prepare(`UPDATE refs SET ${sets.join(', ')} WHERE id = ? AND vault_id = ?`).run(...params);
+    } else {
+      db.prepare(`UPDATE refs SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+    }
+    return getRef(numId, vaultId);
   }
 
-  function deleteRef(id) {
-    const existing = getRef(id);
+  function deleteRef(id, vaultId) {
+    const existing = getRef(id, vaultId);
     if (!existing) return null;
-    db.prepare('DELETE FROM refs WHERE id = ?').run(Number(id));
+    if (vaultId !== undefined && vaultId !== null) {
+      db.prepare('DELETE FROM refs WHERE id = ? AND vault_id = ?').run(Number(id), String(vaultId));
+    } else {
+      db.prepare('DELETE FROM refs WHERE id = ?').run(Number(id));
+    }
     return existing;
   }
 
@@ -326,15 +417,22 @@ function createDatabase(dataDir) {
     db.exec('DELETE FROM refs;');
   }
 
-  function findByUrlOrYouTube(url, videoId) {
+  function findByUrlOrYouTube(url, videoId, vaultId) {
+    const scoped = vaultId !== undefined && vaultId !== null;
     if (url) {
-      const row = db.prepare('SELECT id FROM refs WHERE url = ? ORDER BY id ASC LIMIT 1').get(url);
-      if (row) return getRef(row.id);
+      const row = scoped
+        ? db
+            .prepare('SELECT id FROM refs WHERE url = ? AND vault_id = ? ORDER BY id ASC LIMIT 1')
+            .get(url, String(vaultId))
+        : db.prepare('SELECT id FROM refs WHERE url = ? ORDER BY id ASC LIMIT 1').get(url);
+      if (row) return getRef(row.id, vaultId);
     }
     if (videoId) {
-      const rows = db.prepare('SELECT id, url FROM refs ORDER BY id ASC').all();
+      const rows = scoped
+        ? db.prepare('SELECT id, url FROM refs WHERE vault_id = ? ORDER BY id ASC').all(String(vaultId))
+        : db.prepare('SELECT id, url FROM refs ORDER BY id ASC').all();
       for (const row of rows) {
-        if (parseYouTubeId(row.url) === videoId) return getRef(row.id);
+        if (parseYouTubeId(row.url) === videoId) return getRef(row.id, vaultId);
       }
     }
     return null;
@@ -367,8 +465,211 @@ function createDatabase(dataDir) {
     }
   }
 
-  function countRefs() {
+  function countRefs(vaultId) {
+    if (vaultId !== undefined && vaultId !== null) {
+      return Number(db.prepare('SELECT COUNT(*) AS c FROM refs WHERE vault_id = ?').get(String(vaultId)).c);
+    }
     return Number(db.prepare('SELECT COUNT(*) AS c FROM refs').get().c);
+  }
+
+  function listPendingRefs() {
+    const rows = db
+      .prepare("SELECT * FROM refs WHERE meta LIKE '%\"fetchStatus\":\"pending\"%' ORDER BY id ASC")
+      .all();
+    return rows.map((row) => ({ ref: mapRef(row), vaultId: row.vault_id || 'local' }));
+  }
+
+  function findMediaVault(filename) {
+    const name = String(filename || '');
+    if (!/^[A-Za-z0-9._-]+$/.test(name) || name.includes('..')) return null;
+    const url = '/media/' + name;
+    const like = '%' + url.replace(/[\\%_]/g, (m) => '\\' + m) + '%';
+    const rows = db
+      .prepare("SELECT vault_id, thumbnail, captures FROM refs WHERE thumbnail = ? OR captures LIKE ? ESCAPE '\\'")
+      .all(url, like);
+    for (const row of rows) {
+      if (row.thumbnail === url) return row.vault_id || 'local';
+      const caps = parseJson(row.captures, []);
+      if (Array.isArray(caps) && caps.some((c) => c && (c.url === url || c.previewUrl === url))) {
+        return row.vault_id || 'local';
+      }
+    }
+    return null;
+  }
+
+  /* ------------------------------- Accounts ------------------------------ */
+
+  function mapUser(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      email: row.email || '',
+      name: row.name || '',
+      picture: row.picture || '',
+      isAdmin: Boolean(row.is_admin),
+      createdAt: row.created_at || '',
+      lastLoginAt: row.last_login_at || '',
+      revokedAt: row.revoked_at || '',
+    };
+  }
+
+  function findUserByEmail(email) {
+    const row = db.prepare('SELECT * FROM users WHERE email = ? COLLATE NOCASE').get(String(email || ''));
+    return mapUser(row);
+  }
+
+  function findUserById(id) {
+    const row = db.prepare('SELECT * FROM users WHERE id = ?').get(String(id || ''));
+    return mapUser(row);
+  }
+
+  function createUser({ email, name = '', picture = '', isAdmin = false } = {}) {
+    const id = 'usr_' + require('crypto').randomUUID().replace(/-/g, '').slice(0, 20);
+    const now = nowIso();
+    db.prepare(
+      'INSERT INTO users (id, email, name, picture, is_admin, created_at, last_login_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    ).run(id, String(email || '').trim(), String(name || ''), String(picture || ''), isAdmin ? 1 : 0, now, now);
+    return findUserById(id);
+  }
+
+  function touchUserLogin(id, { name, picture } = {}) {
+    const existing = findUserById(id);
+    if (!existing) return null;
+    db.prepare('UPDATE users SET last_login_at = ?, name = ?, picture = ? WHERE id = ?').run(
+      nowIso(),
+      typeof name === 'string' && name ? name.slice(0, 120) : existing.name,
+      typeof picture === 'string' && picture ? picture.slice(0, 500) : existing.picture,
+      String(id)
+    );
+    return findUserById(id);
+  }
+
+  function setUserAdmin(id, flag) {
+    db.prepare('UPDATE users SET is_admin = ? WHERE id = ?').run(flag ? 1 : 0, String(id));
+    return findUserById(id);
+  }
+
+  function listUsers() {
+    return db.prepare('SELECT * FROM users ORDER BY created_at ASC').all().map(mapUser);
+  }
+
+  function revokeUser(id, at = nowIso()) {
+    db.prepare('UPDATE users SET revoked_at = ? WHERE id = ?').run(String(at), String(id));
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(String(id));
+    return findUserById(id);
+  }
+
+  /* ------------------------------- Invites ------------------------------- */
+
+  function mapInvite(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      email: row.email || '',
+      createdBy: row.created_by || '',
+      createdAt: row.created_at || '',
+      expiresAt: row.expires_at || '',
+      usedAt: row.used_at || '',
+      usedBy: row.used_by || '',
+      revokedAt: row.revoked_at || '',
+    };
+  }
+
+  function createInvite({ email, tokenHash = '', createdBy = '', ttlMs = 24 * 60 * 60 * 1000 } = {}) {
+    const id = 'inv_' + require('crypto').randomUUID().replace(/-/g, '').slice(0, 16);
+    const now = Date.now();
+    const createdAt = new Date(now).toISOString();
+    const expiresAt = new Date(now + Math.max(1000, Number(ttlMs) || 0)).toISOString();
+    db.prepare(
+      'INSERT INTO invites (id, email, token_hash, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run(id, String(email || '').trim().toLowerCase(), String(tokenHash || ''), String(createdBy || ''), createdAt, expiresAt);
+    return mapInvite(db.prepare('SELECT * FROM invites WHERE id = ?').get(id));
+  }
+
+  function getInvite(id) {
+    return mapInvite(db.prepare('SELECT * FROM invites WHERE id = ?').get(String(id || '')));
+  }
+
+  function listInvites() {
+    return db.prepare('SELECT * FROM invites ORDER BY created_at DESC').all().map(mapInvite);
+  }
+
+  function revokeInvite(id) {
+    db.prepare('UPDATE invites SET revoked_at = ? WHERE id = ? AND used_at = \'\' AND revoked_at = \'\'').run(
+      nowIso(),
+      String(id || '')
+    );
+    return getInvite(id);
+  }
+
+  function findValidInviteForEmail(email, tokenHash) {
+    const now = nowIso();
+    const normalized = String(email || '').trim().toLowerCase();
+    if (tokenHash) {
+      const row = db
+        .prepare(
+          "SELECT * FROM invites WHERE token_hash = ? AND email = ? COLLATE NOCASE AND used_at = '' AND revoked_at = '' AND expires_at > ? ORDER BY created_at DESC LIMIT 1"
+        )
+        .get(String(tokenHash), normalized, now);
+      if (row) return mapInvite(row);
+      // 토큰이 주어졌는데 일치하지 않으면 이메일만으로 허용하지 않는다.
+      return null;
+    }
+    const row = db
+      .prepare(
+        "SELECT * FROM invites WHERE email = ? COLLATE NOCASE AND used_at = '' AND revoked_at = '' AND expires_at > ? ORDER BY created_at DESC LIMIT 1"
+      )
+      .get(normalized, now);
+    return mapInvite(row);
+  }
+
+  function consumeInvite(id, userId) {
+    db.prepare('UPDATE invites SET used_at = ?, used_by = ? WHERE id = ?').run(nowIso(), String(userId || ''), String(id || ''));
+    return getInvite(id);
+  }
+
+  /* ------------------------------- Sessions ------------------------------ */
+
+  function createSession({ idHash, userId, ttlMs = 14 * 24 * 60 * 60 * 1000 } = {}) {
+    const now = Date.now();
+    const createdAt = new Date(now).toISOString();
+    const expiresAt = new Date(now + Math.max(1000, Number(ttlMs) || 0)).toISOString();
+    db.prepare('INSERT INTO sessions (id_hash, user_id, created_at, expires_at, last_seen_at) VALUES (?, ?, ?, ?, ?)').run(
+      String(idHash),
+      String(userId),
+      createdAt,
+      expiresAt,
+      createdAt
+    );
+    return { idHash: String(idHash), userId: String(userId), createdAt, expiresAt };
+  }
+
+  function getSession(idHash) {
+    const row = db.prepare('SELECT * FROM sessions WHERE id_hash = ?').get(String(idHash || ''));
+    if (!row) return null;
+    return {
+      idHash: row.id_hash,
+      userId: row.user_id,
+      createdAt: row.created_at || '',
+      expiresAt: row.expires_at || '',
+      lastSeenAt: row.last_seen_at || '',
+    };
+  }
+
+  function touchSession(idHash, at = nowIso()) {
+    db.prepare('UPDATE sessions SET last_seen_at = ? WHERE id_hash = ?').run(String(at), String(idHash));
+  }
+
+  function deleteSession(idHash) {
+    db.prepare('DELETE FROM sessions WHERE id_hash = ?').run(String(idHash || ''));
+  }
+
+  function deleteSessionsForUser(userId) {
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(String(userId || ''));
+  }
+
+  function pruneSessions(at = nowIso()) {
+    db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(String(at));
   }
 
   /* ------------------------------ Revisions ------------------------------ */
@@ -406,9 +707,9 @@ function createDatabase(dataDir) {
     };
   }
 
-  function addRevision(refId, options = {}) {
+  function addRevision(refId, options = {}, vaultId) {
     const numId = Number(refId);
-    const existing = getRef(numId);
+    const existing = getRef(numId, vaultId);
     if (!existing) return null;
     const fields =
       options.fields && typeof options.fields === 'object' ? options.fields : pickRevisionFields(existing);
@@ -477,12 +778,39 @@ function createDatabase(dataDir) {
     getFacets,
     transaction,
     countRefs,
+    listPendingRefs,
+    findMediaVault,
     pickRevisionFields,
     addRevision,
     listRevisions,
     getRevision,
+    // accounts / invites / sessions
+    findUserByEmail,
+    findUserById,
+    createUser,
+    touchUserLogin,
+    setUserAdmin,
+    listUsers,
+    revokeUser,
+    createInvite,
+    getInvite,
+    listInvites,
+    revokeInvite,
+    findValidInviteForEmail,
+    consumeInvite,
+    createSession,
+    getSession,
+    touchSession,
+    deleteSession,
+    deleteSessionsForUser,
+    pruneSessions,
     close,
   };
 }
 
-module.exports = { createDatabase, nowIso, REVISION_FIELDS: ['axes', 'keywords', 'why', 'prompt_directive', 'report', 'analysis_mode', 'analysis_model', 'analyzed_at'] };
+module.exports = {
+  createDatabase,
+  nowIso,
+  SCHEMA_VERSION,
+  REVISION_FIELDS: ['axes', 'keywords', 'why', 'prompt_directive', 'report', 'analysis_mode', 'analysis_model', 'analyzed_at'],
+};

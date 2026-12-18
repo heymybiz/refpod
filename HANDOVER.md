@@ -624,9 +624,21 @@ D:\Saas\Refpod\
 
 - [ ] `D:\Saas\Refpod` 폴더와 `node_modules` 존재 확인
 - [ ] `start_refpod.bat` 실행 → `http://127.0.0.1:4310` 열림 확인
-- [ ] `npm test` 11/11 통과 확인
+- [ ] `npm test` 23/23 통과 확인 (로컬 11 + 서버 모드 12)
 - [ ] `npm run test:ui` 13단계 통과 확인 (Chrome/Edge, 인터넷 필요)
 - [ ] `data/config.json`의 AI 연결 상태 확인 (현재 openai/google/xai 모두 OAuth 연결됨. 토큰이 만료되면 설정 → AI 연결에서 다시 로그인하거나 CLI 가져오기)
 - [ ] `data/` 폴더를 Git/외부 공유하지 않도록 주의
 - [ ] 다음 작업 전 이 문서 10절(모델·OAuth 검토)과 12절(우선순위) 확인
 - [ ] 변경 후 `README.md`·`HANDOVER.md`·`.workbuddy-ai/memory/YYYY-MM-DD.md` 갱신
+
+---
+
+## 16. M1 서버 모드 구현 (2026-12-19) — **구현 완료**
+
+- 상세 문서: `docs/M1_SERVER_MODE.md` (환경 변수, 구현 내용, 테스트 23/23, 남은 M2·M3)
+- D1 결과: Oracle SSH 3개 IP 모두 22번 포트 타임아웃(로컬에서 GitHub SSH 22는 정상) → D3(A/B/C) 선택 또는 지원 채팅 병행 필요. D2(M1)는 호스팅과 무관하게 완료.
+- 신규 서버 모듈: `server/settings.js`(모드·한도), `server/volume.js`(볼륨 표식·스키마 검증), `server/auth.js`(Google OIDC PKCE·초대·세션·CSRF·관리자 API), `server/ssrf.js`(아웃바운드 SSRF 가드), `server/ratelimit.js`
+- 변경: `server/db.js`(vault_id·users/invites/sessions·user_version=1 마이그레이션·미디어 소유자 조회), `server/app.js`(서버 모드 게이트·보관함 스코프·인증 미디어/Range·409·64MiB/12GiB 한도·비활성 라우트·pending 재개), `server/index.js`(서버 모드 시작), `server/config.js`(서버 모드 기본 manual·OAuth 비활성), `server/media.js`(서버 모드 safeFetch), 프론트(`public/index.html`, `public/js/app.js`, `public/css/app.css`: 로그인 게이트·사용자/로그아웃·서버 모드 UI·한도 안내·409 처리·CSRF 헤더)
+- 배포 파일: `Dockerfile`(node:22.23.4-bookworm-slim, 비루트, VOLUME /var/data/refpod, HEALTHCHECK), `.dockerignore`
+- 테스트: `tests/server-mode.test.js` 12건 추가, `npm test` = 23/23 통과, `npm run test:ui` E2E 13단계 통과(2026-12-19 재검증). Docker 이미지 빌드와 실제 Google OIDC는 미검증(로컬 Docker Desktop 미실행, 클라이언트 ID 없음)
+- 로컬 모드는 기본값 그대로(REFPOD_MODE 미설정)이며 기존 11/11 테스트·E2E 동작에 영향 없음

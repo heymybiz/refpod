@@ -4631,3 +4631,104 @@ kbd {
     scroll-behavior: auto !important;
   }
 }
+
+/* ==========================================================================
+   Server mode · Auth gate & user chip
+   ========================================================================== */
+
+.auth-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 4000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background:
+    radial-gradient(900px 500px at 15% 10%, var(--bg-glow), transparent 60%),
+    radial-gradient(700px 420px at 85% 90%, var(--bg-glow), transparent 60%),
+    var(--bg);
+}
+
+.auth-card {
+  width: min(420px, 100%);
+  padding: 34px 30px 28px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
+  text-align: center;
+}
+
+.auth-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 14px;
+  font-weight: 800;
+  font-size: 20px;
+  color: var(--ink);
+}
+
+.auth-brand .brand-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  color: #fff;
+  background: linear-gradient(140deg, var(--accent), #9b6bff);
+}
+
+.auth-card h2 {
+  margin: 0 0 8px;
+  font-size: 21px;
+  color: var(--ink);
+}
+
+.auth-card p {
+  margin: 0 0 18px;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.auth-btn {
+  display: inline-flex;
+  width: 100%;
+  justify-content: center;
+  padding: 12px 18px;
+  font-size: 14.5px;
+}
+
+.auth-btn.disabled {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.auth-card .auth-note {
+  margin: 14px 0 0;
+  font-size: 12.5px;
+  color: var(--muted-2);
+}
+
+.user-chip {
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 6px 11px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.2;
+}
+
+@media (max-width: 640px) {
+  .user-chip {
+    display: none;
+  }
+}

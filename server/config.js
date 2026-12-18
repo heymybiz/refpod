@@ -109,7 +109,7 @@ function defaultAuthType(key) {
   return PROVIDERS[key].oauth ? 'oauth' : 'apiKey';
 }
 
-function defaultConfig() {
+function defaultConfig(defaultMode = 'auto') {
   const providers = {};
   for (const key of PROVIDER_KEYS) {
     providers[key] = {
@@ -122,15 +122,18 @@ function defaultConfig() {
     };
   }
   return {
-    mode: 'auto',
+    mode: defaultMode === 'manual' ? 'manual' : 'auto',
     provider: 'openai',
     providers,
   };
 }
 
-function mergeConfig(base, loaded) {
+function mergeConfig(base, loaded, options = {}) {
+  const defaultMode = options.defaultMode === 'manual' ? 'manual' : 'auto';
+  const disableOAuth = Boolean(options.disableOAuth);
+  const loadedMode = loaded && (loaded.mode === 'manual' || loaded.mode === 'auto') ? loaded.mode : null;
   const merged = {
-    mode: loaded && loaded.mode === 'manual' ? 'manual' : 'auto',
+    mode: loadedMode || defaultMode,
     provider: loaded && PROVIDER_KEYS.includes(loaded.provider) ? loaded.provider : base.provider,
     providers: {},
   };
@@ -143,6 +146,7 @@ function mergeConfig(base, loaded) {
       if (src.authType === 'apiKey' || src.authType === 'oauth') authType = src.authType;
       else if (apiKey) authType = 'apiKey'; // 예전 버전에서 API 키로 쓰던 설정은 그대로 유지
     }
+    if (disableOAuth) authType = 'apiKey';
     let model = typeof src.model === 'string' && src.model.trim() ? src.model.trim() : '';
     if (!model) {
       model = authType === 'oauth' && meta.oauth ? meta.oauth.defaultModel : meta.defaultModel;
@@ -177,9 +181,11 @@ function validateUrl(url) {
   }
 }
 
-function createConfigStore(dataDir) {
+function createConfigStore(dataDir, options = {}) {
   const filePath = path.join(dataDir, 'config.json');
-  let config = defaultConfig();
+  const defaultMode = options.defaultMode === 'manual' ? 'manual' : 'auto';
+  const disableOAuth = Boolean(options.disableOAuth);
+  let config = defaultConfig(defaultMode);
 
   function save() {
     fs.mkdirSync(dataDir, { recursive: true });
@@ -197,13 +203,13 @@ function createConfigStore(dataDir) {
     try {
       if (fs.existsSync(filePath)) {
         const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-        config = mergeConfig(defaultConfig(), parsed);
+        config = mergeConfig(defaultConfig(defaultMode), parsed, { defaultMode, disableOAuth });
       } else {
-        config = defaultConfig();
+        config = defaultConfig(defaultMode);
         save();
       }
     } catch {
-      config = defaultConfig();
+      config = defaultConfig(defaultMode);
       try {
         save();
       } catch {
@@ -265,9 +271,9 @@ function createConfigStore(dataDir) {
         baseUrl: p.baseUrl,
         defaultBaseUrl: meta.defaultBaseUrl,
         defaultModel: meta.defaultModel,
-        authType: p.authType,
-        configured: p.authType === 'oauth' ? connected : hasKey,
-        oauthSupported: Boolean(meta.oauth),
+        authType: disableOAuth ? 'apiKey' : p.authType,
+        configured: disableOAuth ? hasKey : p.authType === 'oauth' ? connected : hasKey,
+        oauthSupported: disableOAuth ? false : Boolean(meta.oauth),
         oauthBaseUrl: p.oauthBaseUrl || '',
         oauthDefaultUrl: meta.oauth ? meta.oauth.defaultUrl : '',
         oauthDefaultModel: meta.oauth ? meta.oauth.defaultModel : '',
@@ -331,6 +337,11 @@ function createConfigStore(dataDir) {
             err.code = 'VALIDATION_ERROR';
             throw err;
           }
+          if (src.authType === 'oauth' && disableOAuth) {
+            const err = new Error('서버 모드에서는 OAuth 로그인 연결을 사용할 수 없어요. API 키를 사용해 주세요.');
+            err.code = 'VALIDATION_ERROR';
+            throw err;
+          }
           if (src.authType === 'oauth' && !meta.oauth) {
             const err = new Error(`${meta.label}는 OAuth 로그인을 지원하지 않아요. API 키를 사용해 주세요.`);
             err.code = 'VALIDATION_ERROR';
@@ -370,8 +381,14 @@ function createConfigStore(dataDir) {
     const key = PROVIDER_KEYS.includes(providerKey) ? providerKey : config.provider;
     const saved = config.providers[key];
     const meta = PROVIDERS[key];
+    const savedAuthType = disableOAuth ? 'apiKey' : saved.authType || 'apiKey';
     const authType =
-      overrides.authType === 'apiKey' || overrides.authType === 'oauth' ? overrides.authType : saved.authType || 'apiKey';
+      overrides.authType === 'apiKey' || overrides.authType === 'oauth' ? overrides.authType : savedAuthType;
+    if (disableOAuth && authType === 'oauth') {
+      const err = new Error('서버 모드에서는 OAuth 로그인 연결을 사용할 수 없어요. API 키를 사용해 주세요.');
+      err.code = 'VALIDATION_ERROR';
+      throw err;
+    }
     if (authType === 'oauth' && !meta.oauth) {
       const err = new Error(`${meta.label}는 OAuth 로그인을 지원하지 않아요. API 키를 사용해 주세요.`);
       err.code = 'VALIDATION_ERROR';

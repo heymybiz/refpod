@@ -91,7 +91,69 @@ function printBanner(url, dataDir) {
   console.log('');
 }
 
+function printServerBanner(url, dataDir, modeNote) {
+  console.log('');
+  console.log('  RefPod · 레프팟  —  Private Server Mode');
+  console.log('  ────────────────────────────────────────────────────────');
+  console.log(`  주소    ${url}`);
+  console.log(`  저장    ${dataDir}`);
+  console.log('  모드    server (Google 로그인 + 초대 전용, 자동 시드 없음)');
+  if (modeNote) console.log(`  안내    ${modeNote}`);
+  console.log('  종료    Ctrl+C');
+  console.log('  ────────────────────────────────────────────────────────');
+  console.log('');
+}
+
+async function startServerMode() {
+  const host = process.env.REFPOD_HOST || '127.0.0.1';
+  const port = Number(process.env.REFPOD_PORT || process.env.PORT) || 4310;
+  let instance;
+  try {
+    instance = createApp({ mode: 'server' });
+  } catch (err) {
+    console.error('[RefPod] 서버 모드로 시작하지 못했어요:', err && err.message ? err.message : err);
+    if (err && err.code) console.error(`        코드: ${err.code}`);
+    process.exit(1);
+  }
+  let server;
+  try {
+    server = await listen(instance.app, port, host);
+  } catch (err) {
+    console.error('[RefPod] 서버를 시작하지 못했어요:', err && err.message ? err.message : err);
+    instance.close();
+    process.exit(1);
+  }
+  const url = `http://${host}:${port}`;
+  const oidcNote = instance.auth && instance.auth.oidcConfigured() ? '' : 'GOOGLE_CLIENT_ID/SECRET 미설정 — 로그인 불가';
+  printServerBanner(url, instance.dataDir, oidcNote);
+
+  let closing = false;
+  const shutdown = () => {
+    if (closing) return;
+    closing = true;
+    console.log('\n[RefPod] 서버를 종료합니다.');
+    server.close(() => {
+      instance.close();
+      process.exit(0);
+    });
+    setTimeout(() => {
+      try {
+        instance.close();
+      } catch {
+        // ignore
+      }
+      process.exit(0);
+    }, 1500).unref();
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
 async function start() {
+  if (String(process.env.REFPOD_MODE || '').toLowerCase() === 'server') {
+    await startServerMode();
+    return;
+  }
   const host = '127.0.0.1';
   const basePort = Number(process.env.PORT) || 4310;
   const instance = createApp();
