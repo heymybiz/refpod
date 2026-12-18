@@ -642,3 +642,5 @@ D:\Saas\Refpod\
 - 배포 파일: `Dockerfile`(node:22.23.4-bookworm-slim, 비루트, VOLUME /var/data/refpod, HEALTHCHECK), `.dockerignore`
 - 테스트: `tests/server-mode.test.js` 12건 추가, `npm test` = 23/23 통과, `npm run test:ui` E2E 13단계 통과(2026-12-19 재검증). Docker 이미지 빌드와 실제 Google OIDC는 미검증(로컬 Docker Desktop 미실행, 클라이언트 ID 없음)
 - 로컬 모드는 기본값 그대로(REFPOD_MODE 미설정)이며 기존 11/11 테스트·E2E 동작에 영향 없음
+
+- 2026-12-19: Google Drive 활용 검토 — 앱 실행 호스팅은 불가(저장소일 뿐), 대안 A 장비의 암호화 오프사이트 백업 대상으로는 권장. docs/HOSTING_ALTERNATIVES_v1.1.md §7 추가.

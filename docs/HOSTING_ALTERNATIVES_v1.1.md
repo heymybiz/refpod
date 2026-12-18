@@ -116,3 +116,30 @@
 - Google Cloud Free Tier(e2-micro, 결제 계정·카드 필수, 30GB, 이그레스 1GB): https://cloud.google.com/free/docs/free-cloud-features
 - Cloudflare R2 시작(R2 구독 필요): https://developers.cloudflare.com/r2/get-started/
 - Red Hat Developer Sandbox(30일 체험): https://developers.redhat.com/developer-sandbox
+
+---
+
+## 7. Google Drive 활용 가능성 검토 (2026-12-19, 대안 A 관련)
+
+**질문:** 대안 A(보유 상시 장비)에서 Google Drive를 이용할 수 있는가?
+
+### 7-1. 결론
+| 활용 방식 | 가능 여부 | 요약 |
+|---|---|---|
+| RefPod **앱 자체를 Google Drive에 올려 실행** | **불가** | Drive는 파일 저장소이고 서버(컴퓨트)가 아님. Node 프로세스·HTTP 포트·SQLite WAL·미디어 Range 서빙 불가 |
+| Google **Apps Script**로 RefPod 대체 구현 | **부적합** | 6분 실행 제한·일일 쿼터, 상시 HTTP 서버 아님, Node/Express/SQLite 미지원, 64MiB 업로드·영상 스트리밍 부적합 |
+| 대안 A 장비의 **암호화 오프사이트 백업 대상**으로 Drive 사용 | **가능·권장** | rclone(또는 Drive API)로 암호화된 일일 백업 업로드 → PRD의 "암호화 오프사이트 일일 백업(RPO 24h/RTO 4h)" 충족 |
+| Drive를 **실시간 미디어 저장소**로 직접 사용 (Drive for desktop 동기화 폴더) | **비권장** | SQLite(WAL)와 동기화 충돌·손상 위험, Drive API 지연·레이트 리밋, Range 스트리밍 부적합. RefPod는 로컬 디스크에 저장하고 Drive는 백업만 |
+
+### 7-2. 대안 A + Google Drive 백업 구성(권장)
+1. **컴퓨트는 장비 A**: NAS·미니PC·라즈베리파이·여분 노트북에 Docker로 `refpod-server` 실행(로컬 디스크 볼륨).
+2. **백업 생성(장비에서)**: 일 1회 SQLite 온라인 스냅샷(`VACUUM INTO` 또는 `.backup`) + 같은 시점 `media/` → ZIP → **암호화**(gpg 공개키 또는 age; 비밀번호는 채팅 금지, 장비/비밀번호 관리자에만 보관) → 체크섬 목록 생성.
+3. **업로드**: 장비에 `rclone` 설치, Google Drive remote를 OAuth로 연결(토큰은 장비에만 저장) 후 `rclone copy`로 `RefPod/backups/`에 업로드. cron/작업 스케줄러로 매일 실행, 실패 시 알림.
+4. **보존 정책**: 예) 일 7개 + 주 4개 + 월 3개. **무료 15GB**(Gmail·Photos와 공유)이므로 미디어가 12GB 한도에 가까우면 세대 수를 줄이거나 두 번째 무료 저장소를 병행.
+5. **복원 리허설**: 격리 폴더에 내려받아 복호화 → 체크섬 확인 → 새 RefPod 볼륨으로 기동해 로그인·미디어 열람 확인(분기 1회).
+6. **인증 주의**: 개인 Drive는 서비스 계정이 파일을 소유할 수 없어 OAuth 데스크톱 클라이언트 + rclone 방식이 현실적. Google Cloud 프로젝트에서 Drive API 사용 설정 필요(무료).
+7. **참고(확인 필요)**: 2026-12-17 보도 기준, 2027-02-01부터 제3자 AI 도구의 Gmail/Drive/Workspace API 직접 호출을 공식 MCP/CLI로 제한하는 Google 정책 변경이 예고됨. rclone 같은 일반 백업 도구의 영향 여부는 M2 착수 시 공식 문서로 재확인 필요.
+
+### 7-3. 다음에 필요한 것
+- 대안 A로 진행할 경우: 장비 OS/CPU/RAM/디스크 여유/Docker 가능 여부/24시간 가동·정전 대책/업로드 회선 속도
+- Drive 백업을 함께 쓸 경우: 백업용 Google 계정(용량 15GB 여유 확인), 암호화 방식(gpg 공개키 또는 age) 선택 — 비밀값은 채팅으로 보내지 않음
