@@ -150,7 +150,8 @@ D:\Saas\Refpod\
 │  ├─ generate-seed-media.js   # 시드용 썸네일/캡처 PNG 생성기 (외부 라이브러리 없음)
 │  └─ inventory-data.js        # 데이터 인벤토리(읽기 전용: DB 카운트·미디어 용량·해시 목록)
 ├─ docs/
-│  ├─ PRD_REPLY_v1.md          # 비공개 웹앱 전환 PRD v1.0 개발팀 1차 회신 (Render+OIDC 권고, 비용·일정·증빙 양식)
+│  ├─ PRD_REPLY_v1.md          # 비공개 웹앱 전환 PRD v1.0 개발팀 1차 회신 (Render+OIDC 권고, 비용·일정·증빙 양식 — v1.1로 대체됨)
+│  ├─ PRD_REPLY_v1.1.md        # PRD v1.1 첫 회신 (추가 비용 0원: Oracle Always Free VM + Cloudflare Zero Trust 사설 라우트, 자원 확인표·무료 차단 조건·용량·백업/복구·테스트·보류 항목)
 │  └─ data-inventory-2026-12-18.json  # M0 데이터 인벤토리 실측 결과
 ├─ public/
 │  ├─ index.html               # SPA 셸 + SVG 아이콘 스프라이트
@@ -556,7 +557,7 @@ D:\Saas\Refpod\
 
 ### P0 — 바로 할 수 있는 것
 1. **제공사 기본 모델 목록 최신화** (API 키 경로 기본값 `gpt-4.1`, `gemini-2.5-flash`, `claude-sonnet-4-5`, `openai/gpt-4o`가 구세대. OAuth 경로는 최신 모델 목록 반영됨. 직접 입력 기능 유지)
-2. **외부 접속(배포) 준비:** 비공개 웹앱 전환 PRD v1.0의 1차 회신은 `docs/PRD_REPLY_v1.md` 참고(권고: Render Starter + 10GB Persistent Disk(Singapore) + Google OIDC + 초대 허용목록, 월 약 $9.50). 운영자 승인 후 M1(서버 모드·인증·보관함 격리·미디어 권한·readiness/볼륨 표식)부터 구현. `REFPOD_MODE=server`·`REFPOD_DATA_DIR=/var/data/refpod` 설계와 M0 인벤토리(`scripts/inventory-data.js`)는 문서화 완료, 서버 모드 코드는 아직 미구현
+2. **외부 접속(배포) 준비:** 현행 기준 문서는 **PRD v1.1 첫 회신 `docs/PRD_REPLY_v1.1.md`** (v1.0의 유료 Render 권고는 철회, 추가 비용 0원: 기존 Oracle Cloud Always Free VM 1대 + Cloudflare Zero Trust Free 사설 라우트(WARP) + Google OIDC + 초대 허용목록, 오프사이트 백업은 Oracle Object Storage 20GB). v1.0 회신 `docs/PRD_REPLY_v1.md`는 참고용(대체됨). **선행 조건:** 운영자 자원 확인표(VM Always Free 여부·홈 리전·Shape·남은 디스크·Cloudflare 계정·백업 저장소) 회신 전에는 착수·배포 보류. 로컬 단서: `~/.ssh/oci_krxauto`(2026-07-09), known_hosts Oracle 대역 IP 3개 — SSH 접속은 미수행. WARP 없는 브라우저 전용 경로는 보류(공개 호스트명은 Free 약관상 영상·대용량 제한). `REFPOD_MODE=server`·`REFPOD_DATA_DIR=/var/data/refpod` 설계와 M0 인벤토리(`scripts/inventory-data.js`)는 문서화 완료, 서버 모드 코드는 아직 미구현
 
 ### P1 — 기능 확장
 3. **영상 원본 분석 옵션:** Gemini Files API/YouTube URL 기반 영상 분석을 방식 B에 추가. 비용·토큰 가드, 실패 시 이미지 프레임 분석 폴백, 설정 UI에 사용 여부·모델 선택 추가
@@ -583,6 +584,7 @@ D:\Saas\Refpod\
 | 2026-12-18 | **사용성·안전성 업그레이드(P0/P1)**: 원본 이미지 보존(해시·미리보기 분리), 분석 비파괴 적용(제안·이전 버전 되돌리기·전송 이미지 표시), 스테이징 복원, 빠른 수집(저장하고 계속), 검색 AND·`#태그`·이유 없음 필터, 필터 범위 내보내기, 캡처→원본 영상 장면 이동. 테스트 11/11·E2E 13단계 통과, README/HANDOVER 갱신. GitHub 푸시(`cdb45ef`) |
 | 2026-12-18 | 외부 접속(배포) 검토: Firebase Hosting은 정적 전용, App Hosting(Cloud Run)은 인메모리 디스크·인증 부재·로컬 OAuth/CLI 의존·Blaze 필요로 현 구조 그대로 배포 불가 → 10-4에 정리. 로컬 서버 새 코드로 재시작 |
 | 2026-12-18 | 비공개 웹앱 전환 PRD v1.0 1차 회신: Render Starter+10GB 디스크(Singapore, 월 약 $9.50) + Google OIDC + 초대 허용목록 권고, M0 인벤토리(시드 3건·미디어 9개 10.27MB·리비전 0) 실측, 일정·중단·백업/롤백·증빙 양식 작성(`docs/PRD_REPLY_v1.md`, `scripts/inventory-data.js`). 배포·결제·실데이터 이관은 승인 대기로 미실행 |
+| 2026-12-18 | 비공개 웹앱 전환 PRD v1.1 첫 회신(`docs/PRD_REPLY_v1.1.md`): 추가 비용 0원 전제로 유료 Render 권고 철회 → 기존 Oracle Always Free VM + Cloudflare Zero Trust 사설 라우트(WARP) + Google OIDC. 공식 문서 확인(Always Free A1 2 OCPU·12GB, 춘천 A1 불가, 유휴 회수 7일 기준, 사설 라우트 영상 제한 미적용, 공개 호스트명 영상 제공 제한, R2 무료 10GB). 자원 확인표·무료 차단 조건 B1~B11·용량(백업 20GB가 실질 상한 → 미디어 12GB 권고)·백업/복구(RPO 24h/RTO 4h)·테스트 결과(API 11/11)·보류 항목 정리. VM·터널·백업·이관은 미실행, 기준 커밋 `da6dcb1` |
 
 ---
 
