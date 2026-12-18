@@ -172,6 +172,17 @@ async function waitForRefCount(expected, timeout = 12000) {
   throw new Error(`Expected ${expected} refs, got ${refs.length}`);
 }
 
+async function waitForRefMatch(predicate, timeout = 15000) {
+  const started = Date.now();
+  while (Date.now() - started < timeout) {
+    const refs = await getRefs();
+    const found = refs.find(predicate);
+    if (found) return found;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  throw new Error('Timed out waiting for reference match');
+}
+
 async function closeDrawerIfOpen() {
   const open = await page.locator('#drawerRoot').evaluate((el) => !el.hidden);
   if (!open) return;
@@ -270,18 +281,33 @@ async function main() {
   await page.screenshot({ path: path.join(SHOT_DIR, '01-home.png'), fullPage: true });
 
   /* --------------------------- 2. URL 수집(YouTube) --------------------------- */
-  log('2. 빠른 수집 바에서 실제 YouTube URL 수집 → 플레이어·썸네일 확인');
+  log('2. 빠른 수집 바에서 실제 YouTube URL 수집 → 저장하고 계속(포커스 유지) → 카드에서 상세 열기');
   await page.locator('#urlInput').fill('https://youtu.be/dQw4w9WgXcQ');
   assert.equal(await page.locator('#urlSourceText').textContent(), 'YouTube');
   await page.locator('#urlInput').press('Enter');
-  await page.waitForSelector('.drawer', { timeout: 45000 });
-  await page.waitForSelector('.drawer iframe', { timeout: 10000 });
+  // 기본은 "저장하고 계속": 저장 즉시 응답하고 상세를 자동으로 열지 않으며 입력 포커스를 유지한다.
+  const refs4 = await waitForRefCount(4);
+  await page.waitForFunction(() => document.querySelectorAll('.ref-card').length === 4, null, { timeout: 8000 });
+  assert.equal(await page.locator('#drawerRoot').evaluate((el) => el.hidden), true, 'quick capture keeps drawer closed');
+  assert.equal(await page.locator('#urlInput').inputValue(), '');
+  assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id), 'urlInput');
+  // 미리보기(제목·썸네일)는 백그라운드에서 준비된다.
+  let ytRef = refs4.find((r) => r.source === 'youtube' && String(r.url).includes('dQw4w9WgXcQ'));
+  assert.ok(ytRef, 'youtube ref saved immediately');
+  for (let i = 0; i < 100 && !(ytRef && ytRef.thumbnail); i++) {
+    await new Promise((r) => setTimeout(r, 250));
+    ytRef = (await getRefs()).find((r) => r.id === ytRef.id);
+  }
+  assert.ok(ytRef && ytRef.thumbnail, 'background preview prepared');
+  // 저장된 카드(최신 = 맨 앞)를 열어 플레이어·썸네일 확인
+  await page.locator('.ref-card').first().click();
+  await page.waitForSelector('.drawer', { timeout: 10000 });
+  await page.waitForSelector('.drawer iframe', { timeout: 15000 });
   const iframeSrc = await page.locator('.drawer iframe').getAttribute('src');
   assert.ok(iframeSrc.includes('youtube.com/embed/dQw4w9WgXcQ'), 'iframe embeds video');
   const ytTitle = await page.locator('#dTitle').inputValue();
   assert.ok(ytTitle.length > 0, 'YouTube title fetched');
   assert.ok((await page.locator('.strip-tile').count()) >= 2, 'thumbnail + add tiles');
-  assert.equal(await page.locator('#urlInput').inputValue(), '');
   await page.screenshot({ path: path.join(SHOT_DIR, '02-youtube-detail.png') });
   await closeDrawerIfOpen();
   await waitForRefCount(4);
@@ -361,6 +387,45 @@ async function main() {
   await page.locator('#captureFrameBtn').click();
   await page.waitForFunction(() => document.querySelectorAll('#stripWrap .strip-tile').length >= 2, null, { timeout: 10000 });
   await page.waitForTimeout(600);
+
+  // 캡처한 스틸에 원본 영상·시점이 저장되고, 스틸에서 원본 영상의 정확한 장면으로 이동한다.
+  const refsAfterFrame = await getRefs();
+  const videoRefNow = refsAfterFrame.find((r) => r.source === 'local' && r.captures.some((c) => c.type === 'video'));
+  const frameCapNow = videoRefNow.captures.find((c) => c.type === 'image');
+  const videoCapNow = videoRefNow.captures.find((c) => c.type === 'video');
+  assert.equal(frameCapNow.sourceVideoId, videoCapNow.id, 'still records its source video');
+  assert.ok(Math.abs(frameCapNow.timeMs - 800) <= 250, `still records capture time (~800ms, got ${frameCapNow.timeMs})`);
+  await page.locator(`#stripWrap .strip-tile[data-capture-id="${frameCapNow.id}"]`).click();
+  await page.waitForSelector('[data-daction="jump-source"]', { timeout: 5000 });
+  assert.ok((await page.locator('[data-daction="jump-source"]').textContent()).includes('원본 장면 보기'));
+  // 영상 시점을 0초로 옮긴 뒤 "원본 장면 보기"로 캡처 시점(0.8초)으로 되돌아오는지 확인
+  await page.locator('#stripWrap .strip-tile[data-capture-id="' + videoCapNow.id + '"]').click();
+  await page.waitForSelector('#detailVideo', { timeout: 10000 });
+  await page.evaluate(
+    () =>
+      new Promise((resolve) => {
+        const v = document.getElementById('detailVideo');
+        if (!v) return resolve(false);
+        v.currentTime = 0;
+        v.addEventListener('seeked', () => resolve(true), { once: true });
+        setTimeout(() => resolve(false), 2500);
+      })
+  );
+  await page.locator('#stripWrap .strip-tile[data-capture-id="' + frameCapNow.id + '"]').click();
+  await page.waitForSelector('[data-daction="jump-source"]', { timeout: 5000 });
+  await page.locator('[data-daction="jump-source"]').click();
+  await page.waitForFunction(
+    () => {
+      const v = document.getElementById('detailVideo');
+      return v && v.readyState >= 1 && Math.abs((v.currentTime || 0) - 0.8) <= 0.25;
+    },
+    null,
+    { timeout: 10000 }
+  );
+  const jumpTime = await page.evaluate(() => document.getElementById('detailVideo')?.currentTime || 0);
+  assert.ok(Math.abs(jumpTime - 0.8) <= 0.25, `jump lands within 0.25s (${jumpTime})`);
+  await page.screenshot({ path: path.join(SHOT_DIR, '04b-jump-to-source.png') });
+
   await page.locator('#stripWrap .strip-tile[data-key="thumb"]').click();
   await page.waitForSelector('#detailImage');
   await page.waitForTimeout(300);
@@ -429,6 +494,13 @@ async function main() {
   await page.waitForFunction(() => document.querySelectorAll('.ref-card').length === 1, null, { timeout: 5000 });
   await page.locator('[data-axis-filter="all"]').click();
   await page.waitForFunction(() => document.querySelectorAll('.ref-card').length === 6, null, { timeout: 5000 });
+  // 여러 단어 AND 검색 + #태그 정확 일치
+  await page.locator('#searchInput').fill('붙여넣기 네온');
+  await page.waitForFunction(() => document.querySelectorAll('.ref-card').length === 1, null, { timeout: 5000 });
+  await page.locator('#searchInput').fill('#테스트');
+  await page.waitForFunction(() => document.querySelectorAll('.ref-card').length === 1, null, { timeout: 5000 });
+  await page.locator('#searchClear').click();
+  await page.waitForFunction(() => document.querySelectorAll('.ref-card').length === 6, null, { timeout: 5000 });
 
   /* ---------------------- 7. 설정 UI: 방식 B + API 키 ---------------------- */
   log('7. 설정 모달에서 OpenAI 호환 API 키·Base URL 입력 → 연결 테스트 → 저장');
@@ -455,10 +527,16 @@ async function main() {
   assert.equal(configRaw.providers.openai.baseUrl, `${mockBase}/v1`);
 
   /* ---------------------- 8. 방식 B: 원클릭 AI 분석 ---------------------- */
-  log('8. 방식 B: AI 6축 분석 실행 → 축·키워드·이유·프롬프트·리포트 자동 채움');
+  log('8. 방식 B: AI 6축 분석 실행 → 기존 값 보호(제안) → 모두 적용 → 자동 채움 확인');
   await openCardByText('35mm 로우 앵글');
+  const beforeRef3 = (await apiGet('/api/references/3')).reference;
   await page.waitForSelector('[data-daction="run-ai"]', { timeout: 5000 });
   await page.locator('[data-daction="run-ai"]').click();
+  // 기존 내용이 있는 레퍼런스는 자동으로 덮어쓰지 않고 제안 패널로 남긴다.
+  await page.waitForSelector('.suggestions-panel', { timeout: 15000 });
+  assert.equal(await page.locator('#dKeywords').inputValue(), beforeRef3.keywords, 'existing keywords preserved');
+  assert.ok((await page.locator('.suggestions-panel').textContent()).includes('모의 네온 · 젖은 노면'));
+  await page.locator('[data-daction="apply-all-suggestions"]').click();
   await page.waitForFunction(
     () => document.querySelector('#dKeywords')?.value === '모의 네온 · 젖은 노면',
     null,
@@ -510,6 +588,9 @@ async function main() {
   assert.ok(clipTypes.includes('image/png'), `clipboard has image/png (${clipTypes.join(',')})`);
   await page.locator('#manualResult').fill(MANUAL_REPORT);
   await page.locator('[data-daction="auto-organize"]').click();
+  // 기존 내용은 보호되고 제안 패널이 뜬다 → 모두 적용
+  await page.waitForSelector('.suggestions-panel', { timeout: 10000 });
+  await page.locator('[data-daction="apply-all-suggestions"]').click();
   await page.waitForFunction(
     () => document.querySelector('#dKeywords')?.value === '수동 정리 키워드 · 테스트',
     null,
@@ -531,16 +612,24 @@ async function main() {
   await closeDrawerIfOpen();
 
   /* ---------------------- 10. 차단/OG URL 수집 UI ---------------------- */
-  log('10. 차단된 사이트 안내 UI + OG 이미지 자동 수집 UI');
+  log('10. 차단된 사이트 안내 UI + OG 이미지 자동 수집 UI (저장하고 계속 → 카드 열기)');
   await page.locator('#urlInput').fill(`${mockBase}/page-blocked`);
   await page.locator('#urlInput').press('Enter');
+  await waitForRefCount(7);
+  const blockedRef = await waitForRefMatch((r) => r.url === `${mockBase}/page-blocked` && r.meta && r.meta.fetchStatus === 'blocked');
+  assert.ok(blockedRef, 'blocked ref stored with guidance state');
+  await page.waitForFunction(() => document.querySelectorAll('.ref-card').length === 7, null, { timeout: 8000 });
+  await page.locator('.ref-card').first().click();
   await page.waitForSelector('.drawer .media-placeholder', { timeout: 15000 });
   const blockedText = await page.locator('#stageWrap').textContent();
   assert.ok(blockedText.includes('자동으로 미리보기를 가져오지 못했어요') || blockedText.includes('직접'));
   await closeDrawerIfOpen();
-  await waitForRefCount(7);
   await page.locator('#urlInput').fill(`${mockBase}/page`);
   await page.locator('#urlInput').press('Enter');
+  await waitForRefCount(8);
+  await waitForRefMatch((r) => r.url === `${mockBase}/page` && String(r.thumbnail).startsWith('/media/og_'));
+  await page.waitForFunction(() => document.querySelectorAll('.ref-card').length === 8, null, { timeout: 8000 });
+  await page.locator('.ref-card').first().click();
   await page.waitForSelector('.drawer #detailImage', { timeout: 15000 });
   assert.equal(await page.locator('#dTitle').inputValue(), 'Mock OG Page');
   await page.waitForFunction(() => {
@@ -579,7 +668,27 @@ async function main() {
   const zip = new AdmZip(fs.readFileSync(backup.path));
   const manifest = JSON.parse(zip.getEntry('manifest.json').getData().toString('utf8'));
   assert.equal(manifest.referenceCount, 8);
+  assert.ok(manifest.mediaBytes > 0);
   assert.equal(fs.readFileSync(backup.path).includes(Buffer.from('sk-e2e-test-key')), false, 'API key excluded from backup');
+
+  // 검색 결과만 내보내기: 필터가 있으면 기본 범위가 "현재 결과"이고 그 1건만 내려받는다.
+  await page.locator('#searchInput').fill('붙여넣은 캡처 테스트');
+  await page.waitForFunction(() => document.querySelectorAll('.ref-card').length === 1, null, { timeout: 5000 });
+  await page.locator('#exportBtn').click();
+  await page.waitForSelector('#exportMenu:not([hidden])');
+  assert.ok((await page.locator('[data-export-scope="filtered"]').textContent()).includes('현재 결과 1건'));
+  assert.ok((await page.locator('[data-export-scope="all"]').textContent()).includes('전체 8건'));
+  const [filteredDownload] = await Promise.all([
+    page.waitForEvent('download', { timeout: 30000 }),
+    page.locator('#exportMenu [data-export="csv"]').click(),
+  ]);
+  const filteredPath = path.join(TMP, `e2e-filtered-${Date.now()}.csv`);
+  await filteredDownload.saveAs(filteredPath);
+  const filteredCsvText = fs.readFileSync(filteredPath, 'utf8');
+  assert.equal(filteredCsvText.split('\r\n').filter(Boolean).length, 2, 'filtered export has header + 1 row');
+  assert.ok(filteredCsvText.includes('붙여넣은 캡처 테스트'));
+  await page.locator('#searchClear').click();
+  await page.waitForFunction(() => document.querySelectorAll('.ref-card').length === 8, null, { timeout: 5000 });
 
   /* ---------------------- 12. 백업 복원 UI (병합/전체 교체) ---------------------- */
   log('12. 백업 복원 UI: 기존 데이터에 병합(8→16) 후 전체 교체(16→8)');

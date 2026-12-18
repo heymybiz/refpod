@@ -18,15 +18,18 @@ const {
   detectSource,
   parseYouTubeId,
 } = require('./sources');
-const { AXES, AXIS_MAP, buildManualPrompt } = require('./prompt');
+const { AXES, AXIS_MAP, normalizeAxes, buildManualPrompt } = require('./prompt');
 const { parseAnalysisText } = require('./parser');
 const { enrichReference, BLOCKED_MESSAGE } = require('./metadata');
 const {
   uploadKind,
   extOf,
+  mimeFromExt,
   isLocalMediaUrl,
+  isAllowedMediaUrlValue,
   removeMediaFiles,
   getMediaStats,
+  normalizeCapture,
 } = require('./media');
 const { runAnalysis, testConnection, LLMError } = require('./llm');
 const { createOAuthManager } = require('./oauth');
@@ -54,18 +57,8 @@ function isPlainObject(value) {
 }
 
 function isAllowedMediaUrl(value) {
-  if (typeof value !== 'string') return false;
   if (value === '') return true;
-  if (/^\/media\/[A-Za-z0-9._-]+$/.test(value)) return true;
-  if (/^https?:\/\//i.test(value)) {
-    try {
-      const u = new URL(value);
-      return u.protocol === 'http:' || u.protocol === 'https:';
-    } catch {
-      return false;
-    }
-  }
-  return false;
+  return isAllowedMediaUrlValue(value);
 }
 
 function fixOriginalName(name) {
@@ -110,10 +103,51 @@ function createApp(options = {}) {
     const used = new Set();
     for (const ref of db.listAllRefs()) {
       if (ref.thumbnail) used.add(ref.thumbnail);
-      for (const c of ref.captures || []) if (c && c.url) used.add(c.url);
+      for (const c of ref.captures || []) {
+        if (!c) continue;
+        if (c.url) used.add(c.url);
+        if (c.previewUrl) used.add(c.previewUrl);
+      }
     }
     const toDelete = [...new Set(list)].filter((u) => !used.has(u));
     if (toDelete.length) removeMediaFiles(toDelete, mediaDir);
+  }
+
+  function allMediaUrlsOfRef(ref) {
+    const urls = [];
+    if (ref.thumbnail) urls.push(ref.thumbnail);
+    for (const c of ref.captures || []) {
+      if (!c) continue;
+      if (c.url) urls.push(c.url);
+      if (c.previewUrl) urls.push(c.previewUrl);
+    }
+    return urls;
+  }
+
+  function parseListFilters(query = {}) {
+    return {
+      search: query.search || '',
+      source: query.source || 'all',
+      axis: query.axis || 'all',
+      favorite: query.favorite,
+      whyEmpty: query.whyEmpty,
+      sort: query.sort || 'newest',
+    };
+  }
+
+  function exportRefsForRequest(req) {
+    if (req.query.scope === 'filtered') {
+      return db.listRefs(parseListFilters(req.query)).items;
+    }
+    return db.listAllRefs();
+  }
+
+  function sha256OfFile(filePath) {
+    try {
+      return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+    } catch {
+      return '';
+    }
   }
 
   function getRefOr404(id) {
@@ -151,13 +185,7 @@ function createApp(options = {}) {
   /* ----------------------------- References ----------------------------- */
 
   app.get('/api/references', (req, res) => {
-    const result = db.listRefs({
-      search: req.query.search || '',
-      source: req.query.source || 'all',
-      axis: req.query.axis || 'all',
-      favorite: req.query.favorite,
-      sort: req.query.sort || 'newest',
-    });
+    const result = db.listRefs(parseListFilters(req.query));
     res.json(result);
   });
 
@@ -170,6 +198,7 @@ function createApp(options = {}) {
     const body = isPlainObject(req.body) ? req.body : {};
     const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
     const url = rawUrl ? normalizeUrl(rawUrl) : '';
+    const background = body.background === true;
     let source = SOURCE_KEYS.includes(body.source) ? body.source : url ? detectSource(url) : 'local';
     if (!url && !SOURCE_KEYS.includes(body.source)) source = 'local';
     const ytId = url ? parseYouTubeId(url) : null;
@@ -177,10 +206,11 @@ function createApp(options = {}) {
     if (url) {
       const duplicate = db.findByUrlOrYouTube(url, ytId);
       if (duplicate) {
+        const noLabel = String(duplicate.no ?? duplicate.id).padStart(2, '0');
         return res.json({
           reference: duplicate,
           duplicate: true,
-          notice: { type: 'info', message: '이미 수집한 레퍼런스예요. 기존 항목을 열었어요.' },
+          notice: { type: 'info', message: `이미 수집한 레퍼런스예요. (No. ${noLabel})` },
         });
       }
     }
@@ -193,6 +223,64 @@ function createApp(options = {}) {
       meta: {},
     });
     let notice = null;
+
+    if (url && background) {
+      // 빠른 수집: 레코드를 먼저 저장하고 응답한 뒤, 제목·썸네일 준비는 백그라운드에서 마친다.
+      const fallbackTitle = url ? new URL(url).hostname.replace(/^www\./, '') : '';
+      ref = db.updateRef(ref.id, {
+        title: fallbackTitle,
+        meta: { fetchStatus: 'pending', fetchedAt: new Date().toISOString() },
+      });
+      const targetId = ref.id;
+      const snapshot = { ...ref, title: '' };
+      setImmediate(() => {
+        enrichReference(snapshot, { mediaDir, overwrite: false })
+          .then((enrich) => {
+            try {
+              const current = db.getRef(targetId);
+              if (!current) return;
+              const updates = enrich.updates || {};
+              const patch = {};
+              const host = url ? new URL(url).hostname.replace(/^www\./, '') : '';
+              if (updates.title && (!current.title || current.title === host)) {
+                patch.title = updates.title;
+              }
+              if (updates.thumbnail && !current.thumbnail) {
+                patch.thumbnail = updates.thumbnail;
+              }
+              const nextMeta = { ...current.meta, ...(updates.meta || {}) };
+              if (updates.meta && updates.meta.thumbnailAuto) nextMeta.thumbnailAuto = true;
+              patch.meta = nextMeta;
+              db.updateRef(targetId, patch);
+            } catch {
+              // ignore background update failures (e.g. server closing)
+            }
+          })
+          .catch(() => {
+            try {
+              const current = db.getRef(targetId);
+              if (!current) return;
+              db.updateRef(targetId, {
+                title: current.title || (url ? new URL(url).hostname.replace(/^www\./, '') : ''),
+                meta: {
+                  ...current.meta,
+                  fetchStatus: 'blocked',
+                  fetchMessage: BLOCKED_MESSAGE,
+                  fetchedAt: new Date().toISOString(),
+                },
+              });
+            } catch {
+              // ignore
+            }
+          });
+      });
+      return res.status(201).json({
+        reference: ref,
+        duplicate: false,
+        pending: true,
+        notice: { type: 'info', message: '저장했어요. 미리보기를 준비 중이에요.' },
+      });
+    }
 
     if (url) {
       try {
@@ -268,15 +356,9 @@ function createApp(options = {}) {
       if (!Array.isArray(body.captures)) throw httpError(400, '캡처 목록은 배열이어야 해요.', 'VALIDATION_ERROR');
       if (body.captures.length > 40) throw httpError(400, '캡처는 최대 40개까지 저장할 수 있어요.', 'VALIDATION_ERROR');
       patch.captures = body.captures.map((c) => {
-        if (!c || typeof c !== 'object') throw httpError(400, '캡처 항목 형식이 올바르지 않아요.', 'VALIDATION_ERROR');
-        if (!isAllowedMediaUrl(c.url) || !c.url) throw httpError(400, '캡처 주소 형식이 올바르지 않아요.', 'VALIDATION_ERROR');
-        return {
-          id: typeof c.id === 'string' && c.id ? c.id : 'cap_' + crypto.randomUUID().slice(0, 10),
-          url: c.url,
-          type: c.type === 'video' ? 'video' : 'image',
-          name: typeof c.name === 'string' ? c.name.slice(0, 300) : '',
-          addedAt: typeof c.addedAt === 'string' ? c.addedAt : new Date().toISOString(),
-        };
+        const normalized = normalizeCapture(c);
+        if (!normalized) throw httpError(400, '캡처 항목 형식이 올바르지 않아요.', 'VALIDATION_ERROR');
+        return normalized;
       });
     }
     if ('axes' in body) {
@@ -338,15 +420,14 @@ function createApp(options = {}) {
     }
 
     const updated = db.updateRef(ref.id, patch);
-    const oldUrls = [ref.thumbnail, ...(ref.captures || []).map((c) => c.url)];
-    pruneUnusedMedia(oldUrls);
+    pruneUnusedMedia(allMediaUrlsOfRef(ref));
     res.json({ reference: updated });
   });
 
   app.delete('/api/references/:id', (req, res) => {
     const ref = getRefOr404(req.params.id);
     const deleted = db.deleteRef(ref.id);
-    pruneUnusedMedia([ref.thumbnail, ...(ref.captures || []).map((c) => c.url)]);
+    pruneUnusedMedia(allMediaUrlsOfRef(ref));
     res.json({ ok: true, deletedId: deleted.id });
   });
 
@@ -372,7 +453,7 @@ function createApp(options = {}) {
 
   const mediaUpload = multer({
     storage: mediaStorage,
-    limits: { fileSize: 400 * 1024 * 1024, files: 12 },
+    limits: { fileSize: 400 * 1024 * 1024, files: 24 },
     fileFilter(req, file, cb) {
       if (!uploadKind(file.originalname, file.mimetype)) {
         const err = new Error(
@@ -396,22 +477,68 @@ function createApp(options = {}) {
         next(err);
       }
     },
-    mediaUpload.array('files', 12),
+    mediaUpload.any(),
     (req, res, next) => {
       try {
         const ref = req.refpodRef;
-        const files = Array.isArray(req.files) ? req.files : [];
-        if (!files.length) throw httpError(400, '추가할 파일이 없어요.', 'VALIDATION_ERROR');
+        const allFiles = Array.isArray(req.files) ? req.files : [];
+        const mainFiles = allFiles.filter((f) => f.fieldname === 'files');
+        const previewByIndex = new Map();
+        const cleanupPaths = [];
+        for (const f of allFiles) {
+          if (f.fieldname === 'files') continue;
+          const m = /^preview_(\d+)$/.exec(f.fieldname || '');
+          if (m) previewByIndex.set(Number(m[1]), f);
+          else cleanupPaths.push(f.path);
+        }
+        const cleanupFile = (fp) => {
+          try {
+            if (fp && fs.existsSync(fp)) fs.unlinkSync(fp);
+          } catch {
+            // ignore
+          }
+        };
+        if (!mainFiles.length) {
+          for (const fp of cleanupPaths) cleanupFile(fp);
+          for (const f of previewByIndex.values()) cleanupFile(f.path);
+          throw httpError(400, '추가할 파일이 없어요.', 'VALIDATION_ERROR');
+        }
 
-        const captures = [...(ref.captures || [])];
+        let captureMeta = null;
+        if (typeof req.body.captureMeta === 'string' && req.body.captureMeta) {
+          try {
+            const parsed = JSON.parse(req.body.captureMeta);
+            if (isPlainObject(parsed)) captureMeta = parsed;
+          } catch {
+            captureMeta = null;
+          }
+        }
+        const existingCaptures = ref.captures || [];
+        const sourceVideoId =
+          captureMeta &&
+          typeof captureMeta.sourceVideoId === 'string' &&
+          existingCaptures.some((c) => c.id === captureMeta.sourceVideoId && c.type === 'video')
+            ? captureMeta.sourceVideoId
+            : '';
+        const timeMs =
+          captureMeta &&
+          typeof captureMeta.timeMs === 'number' &&
+          Number.isFinite(captureMeta.timeMs) &&
+          captureMeta.timeMs >= 0
+            ? Math.round(captureMeta.timeMs)
+            : null;
+
+        const captures = [...existingCaptures];
         const added = [];
         const meta = { ...(ref.meta || {}) };
         let thumbnail = ref.thumbnail || '';
         let autoThumb = !thumbnail || meta.thumbnailAuto === true;
         let thumbnailSet = false;
         const now = new Date().toISOString();
+        const consumedPreviews = new Set();
 
-        for (const file of files) {
+        for (let i = 0; i < mainFiles.length; i++) {
+          const file = mainFiles[i];
           const kind = uploadKind(file.originalname, file.mimetype);
           if (!kind) continue;
           const url = '/media/' + file.filename;
@@ -421,7 +548,26 @@ function createApp(options = {}) {
             type: kind,
             name: fixOriginalName(file.originalname) || file.filename,
             addedAt: now,
+            size: file.size,
+            mime: file.mimetype || mimeFromExt(extOf(file.originalname)),
           };
+          if (kind === 'image') {
+            const sha = sha256OfFile(file.path);
+            if (sha) capture.sha256 = sha;
+            const previewFile = previewByIndex.get(i);
+            if (previewFile) {
+              consumedPreviews.add(previewFile.path);
+              if (uploadKind(previewFile.originalname, previewFile.mimetype) === 'image') {
+                capture.previewUrl = '/media/' + previewFile.filename;
+              } else {
+                cleanupFile(previewFile.path);
+              }
+            }
+            if (sourceVideoId && timeMs !== null) {
+              capture.sourceVideoId = sourceVideoId;
+              capture.timeMs = timeMs;
+            }
+          }
           captures.push(capture);
           added.push(capture);
           if (kind === 'image' && autoThumb) {
@@ -431,6 +577,11 @@ function createApp(options = {}) {
             thumbnailSet = true;
           }
         }
+        // 사용되지 않은 미리보기/추가 파일 정리
+        for (const f of previewByIndex.values()) {
+          if (!consumedPreviews.has(f.path)) cleanupFile(f.path);
+        }
+        for (const fp of cleanupPaths) cleanupFile(fp);
         if (!added.length) throw httpError(400, '추가할 수 있는 파일이 없어요.', 'VALIDATION_ERROR');
 
         const updated = db.updateRef(ref.id, { captures, thumbnail, meta });
@@ -457,7 +608,7 @@ function createApp(options = {}) {
       meta.thumbnailAuto = false;
     }
     const updated = db.updateRef(ref.id, { captures: remaining, thumbnail, meta });
-    pruneUnusedMedia([target.url, ref.thumbnail]);
+    pruneUnusedMedia([target.url, target.previewUrl, ref.thumbnail]);
     res.json({ reference: updated, removed: target.id });
   });
 
@@ -483,18 +634,195 @@ function createApp(options = {}) {
     res.json(parsed);
   });
 
+  const ANALYSIS_FIELDS = ['axes', 'keywords', 'why', 'prompt_directive', 'report'];
+
+  function hasAnalysisValue(field, value) {
+    if (field === 'axes') return Array.isArray(value) && value.length > 0;
+    return typeof value === 'string' && value.trim().length > 0;
+  }
+
+  function sameAnalysisValue(field, a, b) {
+    if (field === 'axes') return JSON.stringify(a || []) === JSON.stringify(b || []);
+    return String(a || '').trim() === String(b || '').trim();
+  }
+
+  function normalizeAnalysisIncoming(body) {
+    const fields = isPlainObject(body.fields) ? body.fields : {};
+    const incoming = {};
+    if ('axes' in fields) {
+      if (!Array.isArray(fields.axes)) throw httpError(400, '축은 배열이어야 해요.', 'VALIDATION_ERROR');
+      const keys = [];
+      for (const raw of fields.axes) {
+        if (!AXIS_MAP[raw]) throw httpError(400, '지원하지 않는 축이에요.', 'VALIDATION_ERROR');
+        if (!keys.includes(raw)) keys.push(raw);
+      }
+      if (keys.length > 2) throw httpError(400, '대표 축은 최대 2개까지 선택할 수 있어요.', 'VALIDATION_ERROR');
+      incoming.axes = keys;
+    }
+    const limits = { keywords: 300, why: 600, prompt_directive: 2000, report: 150000 };
+    for (const [field, max] of Object.entries(limits)) {
+      if (field in fields) {
+        if (typeof fields[field] !== 'string') {
+          throw httpError(400, `${field} 값은 문자열이어야 해요.`, 'VALIDATION_ERROR');
+        }
+        if (fields[field].length > max) {
+          throw httpError(400, `입력 길이가 너무 길어요. (${field})`, 'VALIDATION_ERROR');
+        }
+        incoming[field] = fields[field].trim();
+      }
+    }
+    return incoming;
+  }
+
+  /**
+   * 분석 결과를 기존 값 보호 모드(empty)로 반영한다.
+   * - empty: 비어 있는 필드만 채우고, 이미 값이 있는 필드는 suggestions로 돌려준다.
+   * - overwrite: 사용자가 명시적으로 선택한 경우에만 덮어쓴다.
+   * 변경 전에는 항상 이전 버전 스냅샷을 남겨 되돌릴 수 있게 한다.
+   */
+  function applyAnalysisToRef({ refId, incoming, source, model, mode = 'empty', label }) {
+    const current = getRefOr404(refId);
+    const applied = {};
+    const suggestions = {};
+    const kept = [];
+    for (const field of ANALYSIS_FIELDS) {
+      if (!(field in incoming)) continue;
+      const value = incoming[field];
+      if (!hasAnalysisValue(field, value)) continue;
+      const currentValue = current[field];
+      if (sameAnalysisValue(field, currentValue, value)) continue;
+      if (mode === 'overwrite' || !hasAnalysisValue(field, currentValue)) {
+        applied[field] = field === 'axes' ? value : String(value).trim();
+      } else {
+        suggestions[field] = field === 'axes' ? value : String(value).trim();
+        kept.push(field);
+      }
+    }
+    const appliedKeys = Object.keys(applied);
+    if (!appliedKeys.length) {
+      return { reference: current, applied, suggestions, kept, revision: null };
+    }
+    const revision = db.addRevision(refId, {
+      source,
+      label:
+        label ||
+        (source === 'ai' ? 'AI 분석 적용 전' : source === 'manual' ? '수동 정리 적용 전' : '변경 전'),
+      model: model || current.analysis_model || '',
+    });
+    const patch = { ...applied };
+    if (source === 'ai') {
+      patch.analysis_mode = 'ai';
+      patch.analysis_model = model || current.analysis_model || '';
+      patch.analyzed_at = new Date().toISOString();
+    } else if (source === 'manual') {
+      patch.analysis_mode = 'manual';
+      patch.analysis_model = model || '직접 정리 (수동 모드)';
+      patch.analyzed_at = new Date().toISOString();
+    }
+    const updated = db.updateRef(refId, patch);
+    return { reference: updated, applied, suggestions, kept, revision };
+  }
+
   app.post('/api/references/:id/analyze', async (req, res) => {
     const ref = getRefOr404(req.params.id);
+    const body = isPlainObject(req.body) ? req.body : {};
+    const mode = body.mode === 'overwrite' ? 'overwrite' : 'empty';
     const result = await runAnalysis({ ref, configStore, mediaDir, oauthManager });
-    const updated = db.updateRef(ref.id, result.fields);
+    const merge = applyAnalysisToRef({
+      refId: ref.id,
+      incoming: result.fields,
+      source: 'ai',
+      model: result.fields.analysis_model,
+      mode,
+      label: mode === 'overwrite' ? 'AI 재분석 전' : 'AI 자동 채움 전',
+    });
+    const latest = getRefOr404(ref.id);
+    const lastAnalysis = {
+      at: new Date().toISOString(),
+      provider: result.provider,
+      model: result.model,
+      modelLabel: result.fields.analysis_model,
+      imageCount: result.imageCount,
+      fallback: result.fallback,
+      sent: result.images ? result.images.sent : [],
+      skipped: result.images ? result.images.skipped : [],
+      applied: Object.keys(merge.applied),
+      kept: merge.kept,
+    };
+    const updated = db.updateRef(ref.id, { meta: { ...latest.meta, lastAnalysis } });
     res.json({
       reference: updated,
+      applied: merge.applied,
+      suggestions: merge.suggestions,
+      kept: merge.kept,
+      revision: merge.revision,
       meta: {
         provider: result.provider,
         model: result.model,
         imageCount: result.imageCount,
         fallback: result.fallback,
+        images: result.images || { sent: [], skipped: [] },
+        mode,
       },
+    });
+  });
+
+  app.post('/api/references/:id/apply-analysis', (req, res) => {
+    const ref = getRefOr404(req.params.id);
+    const body = isPlainObject(req.body) ? req.body : {};
+    const incoming = normalizeAnalysisIncoming(body);
+    if (!Object.keys(incoming).length) {
+      throw httpError(400, '적용할 분석 필드가 없어요.', 'VALIDATION_ERROR');
+    }
+    const source = ['ai', 'manual', 'restore'].includes(body.source) ? body.source : 'manual';
+    const mode = body.mode === 'overwrite' ? 'overwrite' : 'empty';
+    const model =
+      typeof body.model === 'string' && body.model.trim()
+        ? body.model.trim().slice(0, 240)
+        : source === 'manual'
+        ? '직접 정리 (수동 모드)'
+        : ref.analysis_model || '';
+    const label = typeof body.label === 'string' && body.label.trim() ? body.label.trim().slice(0, 120) : '';
+    const merge = applyAnalysisToRef({ refId: ref.id, incoming, source, model, mode, label });
+    res.json({
+      reference: merge.reference,
+      applied: merge.applied,
+      suggestions: merge.suggestions,
+      kept: merge.kept,
+      revision: merge.revision,
+    });
+  });
+
+  app.get('/api/references/:id/revisions', (req, res) => {
+    const ref = getRefOr404(req.params.id);
+    res.json({ revisions: db.listRevisions(ref.id) });
+  });
+
+  app.post('/api/references/:id/revisions/:revId/restore', (req, res) => {
+    const ref = getRefOr404(req.params.id);
+    const revision = db.getRevision(ref.id, req.params.revId);
+    if (!revision) throw httpError(404, '이전 버전을 찾을 수 없어요.', 'NOT_FOUND');
+    const fields = revision.fields || {};
+    const incoming = {};
+    if (Array.isArray(fields.axes)) incoming.axes = normalizeAxes(fields.axes);
+    for (const field of ['keywords', 'why', 'prompt_directive', 'report']) {
+      if (typeof fields[field] === 'string') incoming[field] = fields[field];
+    }
+    const snapshot = db.addRevision(ref.id, {
+      source: 'restore',
+      label: '되돌리기 전',
+      model: ref.analysis_model || '',
+    });
+    const patch = { ...incoming };
+    if (typeof fields.analysis_mode === 'string') patch.analysis_mode = fields.analysis_mode;
+    if (typeof fields.analysis_model === 'string') patch.analysis_model = fields.analysis_model;
+    if (typeof fields.analyzed_at === 'string') patch.analyzed_at = fields.analyzed_at;
+    const updated = db.updateRef(ref.id, patch);
+    res.json({
+      reference: updated,
+      restored: revision.id,
+      snapshot,
+      revisions: db.listRevisions(ref.id),
     });
   });
 
@@ -569,7 +897,7 @@ function createApp(options = {}) {
   }
 
   app.get('/api/export/xlsx', async (req, res) => {
-    const refs = db.listAllRefs();
+    const refs = exportRefsForRequest(req);
     const buffer = await buildXlsx(refs, { mediaDir });
     const stamp = stampForFile();
     setDownloadHeaders(
@@ -582,7 +910,7 @@ function createApp(options = {}) {
   });
 
   app.get('/api/export/csv', (req, res) => {
-    const refs = db.listAllRefs();
+    const refs = exportRefsForRequest(req);
     const csv = toCsv(refs);
     const stamp = stampForFile();
     setDownloadHeaders(
@@ -595,7 +923,7 @@ function createApp(options = {}) {
   });
 
   app.get('/api/export/tsv', (req, res) => {
-    const refs = db.listAllRefs();
+    const refs = exportRefsForRequest(req);
     res.setHeader('Content-Type', 'text/tab-separated-values; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     res.send(toTsv(refs));

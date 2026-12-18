@@ -42,13 +42,13 @@
 | 항목 | 상태 |
 |---|---|
 | 실행 주소 | `http://127.0.0.1:4310` (서버 실행 중) |
-| `/api/health` | `ok: true`, `version: 1.0.0`, `mode: auto`, `apiConfigured: false` |
+| `/api/health` | `ok: true`, `version: 1.0.0`, `mode: auto` |
 | 데이터 폴더 | `D:\Saas\Refpod\data` |
 | 레퍼런스 | 3건 (시드: TVCF·ShotDeck·YouTube) |
 | 즐겨찾기 / 분석 완료 | 1건 / 3건 |
 | 미디어 파일 | 9개, 약 10.8MB |
-| AI API 키 | 미설정 (사용자가 설정에서 입력해야 방식 B 동작) |
-| 테스트 | `npm test` 9/9 통과 (2026-12-18 재확인) |
+| AI 연결 | openai / google / xai 모두 OAuth 로그인 상태 (API 키 미사용) |
+| 테스트 | `npm test` 11/11 통과 · `npm run test:ui` 13단계 통과 (2026-12-18 재확인) |
 
 > 서버는 백그라운드에서 실행 중일 수 있습니다. 종료 후에는 `start_refpod.bat`을 다시 더블클릭하면 됩니다. 이미 실행 중이면 기존 인스턴스를 감지해 브라우저만 엽니다.
 
@@ -69,7 +69,7 @@
 ### 3-2. 개발자 명령어
 ```bash
 npm start              # 서버 실행 (기본 4310, 브라우저 자동 오픈)
-npm test               # API 통합 테스트 9종 (외부 네트워크 불필요)
+npm test               # API 통합 테스트 11종 (외부 네트워크 불필요)
 npm run test:ui        # 실제 Chrome/Edge E2E 13단계 (YouTube 수집 1건은 인터넷 필요)
 npm run seed-media     # 시드용 썸네일 PNG 재생성
 ```
@@ -108,18 +108,17 @@ npm run seed-media     # 시드용 썸네일 PNG 재생성
 ```
 
 ### 4-3. AI 분석 흐름 (방식 B)
-1. `POST /api/references/:id/analyze`
-2. `llm.js`의 `runAnalysis()`가 설정 모드(`auto`)와 API 키 확인
+1. `POST /api/references/:id/analyze` (본문 `{ mode?: 'empty' | 'overwrite' }`, 기본 `empty`)
+2. `llm.js`의 `runAnalysis()`가 설정 모드(`auto`)와 AI 연결(OAuth 또는 API 키) 확인
 3. `collectImagesForRef()`가 **대표 썸네일 + 이미지 캡처 최대 6장**을 Base64로 수집
-   - 이미지 1장 최대 4.5MB, 전체 최대 13MB
+   - 큰 원본 이미지는 목록용 `previewUrl`(JPEG)을 우선 전송하고, 없으면 원본을 사용
+   - 이미지 1장 최대 4.5MB, 전체 최대 13MB. 제외된 이미지는 사유(`LIMIT_COUNT`, `LIMIT_TOTAL_BYTES`, `TOO_LARGE`, `MISSING_FILE` 등)와 함께 `sent`/`skipped`로 반환
    - 영상 캡처(`type: 'video'`)는 전송하지 않음
 4. `prompt.js`의 시스템 프롬프트 + 사용자 메시지 구성
-5. 제공사별 어댑터 호출
-   - OpenAI / OpenRouter: `POST {baseUrl}/chat/completions` (`Authorization: Bearer`)
-   - Anthropic: `POST {baseUrl}/v1/messages` (`x-api-key`, `anthropic-version: 2023-06-01`)
-   - Google: `POST {baseUrl}/v1beta/models/{model}:generateContent` (`x-goog-api-key`)
+5. 제공사별 어댑터 호출 (API 키: OpenAI/OpenRouter·Anthropic·Google, OAuth: Codex Responses SSE·Grok 프록시·Antigravity CLI)
 6. 응답 텍스트를 JSON으로 파싱 시도 → 실패 시 자유 형식 보고서 파서(`parser.js`)로 폴백
-7. `axes`(최대 2개) / `keywords` / `why` / `prompt_directive` / `report` / `analysis_mode='ai'` / `analysis_model` / `analyzed_at` 저장
+7. `applyAnalysisToRef()`가 **비어 있는 필드만 자동 반영**하고, 기존 값이 있는 필드는 `suggestions`로 반환. 실제 변경이 있을 때만 이전 값 스냅샷을 `ref_revisions`에 저장하고 `analysis_mode='ai'`·`analysis_model`·`analyzed_at`을 갱신. `meta.lastAnalysis`에 전송/제외 이미지·적용/보존 필드 기록
+8. `POST /api/references/:id/apply-analysis`로 제안을 명시 적용(`mode: 'overwrite'`)하거나 `revisions/:revId/restore`로 이전 버전 복구
 
 > 현재는 **이미지 프레임 기반** 분석이며, 영상 원본(비디오·오디오)을 LLM에 직접 보내는 기능은 아직 없습니다.
 
@@ -137,11 +136,11 @@ D:\Saas\Refpod\
 ├─ server/
 │  ├─ index.js                 # 서버 시작, Node 버전 체크, 포트 자동 증가, 중복 인스턴스 감지, 브라우저 오픈, 종료 처리
 │  ├─ app.js                   # Express 앱 생성·API 라우트·검증·에러 처리·정적 파일 제공
-│  ├─ db.js                    # SQLite 스키마(refs, app_meta), CRUD, 검색/필터/정렬, No. 계산
+│  ├─ db.js                    # SQLite 스키마(refs, ref_revisions, app_meta), CRUD, 검색/필터/정렬, No. 계산, 버전 스냅샷
 │  ├─ config.js                # AI 설정(config.json) 로드/저장, API 키 마스킹, 제공사 기본값
 │  ├─ sources.js               # 출처 9종 분류, YouTube ID 파싱, URL 정규화, 소스 라벨
 │  ├─ metadata.js              # YouTube oEmbed/썸네일, 일반 페이지 OG 제목/이미지 수집, 차단 사이트 안내
-│  ├─ media.js                 # 미디어 저장·정리, 이미지 다운로드/Base64 변환, URL→파일 경로 검증
+│  ├─ media.js                 # 미디어 저장·정리, 이미지 다운로드/Base64 변환, URL→파일 경로 검증, 캡처 정규화(normalizeCapture)
 │  ├─ prompt.js                # 6축 정의(AXES), 시스템/사용자 프롬프트 생성, 축 정규화
 │  ├─ parser.js                # 외부 AI 결과 텍스트 → 축/키워드/이유/프롬프트/리포트 분배
 │  ├─ llm.js                   # 제공사 어댑터, 에러 매핑, 연결 테스트, 분석 실행, JSON 파싱
@@ -158,7 +157,7 @@ D:\Saas\Refpod\
 │     ├─ constants.js          # 출처·6축·제공사 메타, 클라이언트 출처 감지, YouTube ID 파싱
 │     └─ markdown.js           # 안전한 마크다운 렌더러(HTML escape, javascript: 링크 차단)
 ├─ tests/
-│  ├─ api.test.js              # API 통합 테스트 9종
+│  ├─ api.test.js              # API 통합 테스트 11종
 │  ├─ e2e.js                   # 실제 브라우저 E2E 13단계 (스크린샷 저장)
 │  └─ fixtures/test-clip.mp4   # 프레임 캡처 테스트용 2초 MP4
 ├─ data/                       # 실행 시 생성, gitignore 대상
@@ -180,7 +179,7 @@ D:\Saas\Refpod\
 | `url` | TEXT | 레퍼런스 URL |
 | `title` | TEXT | 제목 |
 | `thumbnail` | TEXT | 대표 썸네일 URL (`/media/...` 또는 외부 URL) |
-| `captures` | TEXT(JSON) | `[{ id, url, type: 'image'\|'video', name, addedAt }]` |
+| `captures` | TEXT(JSON) | `[{ id, url, type: 'image'\|'video', name, addedAt, previewUrl?, size?, mime?, sha256?, sourceVideoId?, timeMs?, memo? }]` — 원본 보존 메타와 캡처 원본 영상·시점 포함 |
 | `axes` | TEXT(JSON) | 6축 키 배열 (최대 2개): `lighting`, `texture`, `camera`, `vfx`, `color`, `textcg` |
 | `keywords` | TEXT | 핵심 키워드 |
 | `why` | TEXT | 왜 골랐나 (한 줄) |
@@ -197,6 +196,13 @@ D:\Saas\Refpod\
 
 - **`No.`**는 별도 컬럼이 아니라 `SELECT COUNT(*) FROM refs r2 WHERE r2.id <= r.id`로 계산되는 표시용 순번입니다. (복원 시 No. 순서 보존을 위해 id 순서를 활용)
 - `app_meta` 테이블: 앱 내부 키-값 저장용 (예: 시드 완료 플래그).
+- `ref_revisions` 테이블: `id, ref_id, created_at, source('ai'|'manual'|'restore'), label, model, fields(JSON: axes·keywords·why·prompt_directive·report·analysis_mode·analysis_model·analyzed_at)`. 분석/정리 적용·되돌리기 직전 스냅샷을 남기며 레퍼런스당 최근 12개만 유지. ZIP 백업에는 포함되지 않음(백업 파일은 refs만 저장).
+
+### 6-3. 업그레이드 메모 (2026-12-18)
+- 원본 이미지: 업로드 원본을 그대로 저장(`url`), 목록/카드용 썸네일은 `previewUrl`로 분리 저장. `sha256`·`size`·`mime` 기록.
+- 캡처 원본 이동: 로컬 영상 프레임 캡처 시 `sourceVideoId`(원본 영상 캡처 id)와 `timeMs`(캡처 시점) 저장. 상세 화면에서 "원본 장면 보기"로 해당 시점(±0.25초) 이동. 원본 영상이 없으면 버튼 비활성.
+- 검색: 공백으로 나눈 토큰별 AND(각 토큰은 어느 한 필드에라도 포함), `#태그` 토큰은 `json_each(tags)` 정확 일치(대소문자 무시), `whyEmpty=1`은 `why`가 빈 항목만.
+- 내보내기: `scope=filtered` + 목록 필터 쿼리(`search/source/axis/favorite/whyEmpty/sort`) 또는 `scope=all`(기본).
 
 ### 6-2. `data/config.json`
 ```json
@@ -225,17 +231,20 @@ D:\Saas\Refpod\
 | 메서드 | 경로 | 설명 |
 |---|---|---|
 | GET | `/api/health` | 상태, 데이터 경로, 카운트, 현재 모드/키 설정 여부 |
-| GET | `/api/references` | 목록 + 검색(`q`), 필터(출처·축·즐겨찾기), 정렬, facets 반환 |
+| GET | `/api/references` | 목록 + 검색(`search`, 다중 단어 AND·`#태그`), 필터(`source`·`axis`·`favorite`·`whyEmpty`), 정렬, facets 반환 |
 | GET | `/api/references/:id` | 단건 조회 |
-| POST | `/api/references` | URL 수집 또는 로컬 레퍼런스 생성 (중복 감지 포함) |
+| POST | `/api/references` | URL 수집 또는 로컬 레퍼런스 생성 (중복 감지 포함). `background: true`면 즉시 저장 후 제목·썸네일을 백그라운드 보완 |
 | POST | `/api/references/:id/refetch` | URL 메타데이터 재수집 |
-| PATCH | `/api/references/:id` | 필드 수정 (인라인 편집·드로어 자동 저장) |
+| PATCH | `/api/references/:id` | 필드 수정 (인라인 편집·드로어 자동 저장). `captures`는 `normalizeCapture`로 정규화하며 원본 메타·장면 이동 정보 유지 |
 | DELETE | `/api/references/:id` | 레퍼런스 삭제 + 미사용 미디어 정리 |
-| POST | `/api/references/:id/media` | 이미지·영상 업로드 (`multipart`, 필드 `files`, 최대 12개) |
-| DELETE | `/api/references/:id/captures/:captureId` | 캡처 삭제 (+ 필요 시 대표 썸네일 교체) |
+| POST | `/api/references/:id/media` | 이미지·영상 업로드 (`multipart`: `files` 최대 24개, 선택 `preview_<i>` 미리보기, `captureMeta` JSON `{sourceVideoId,timeMs}`) |
+| DELETE | `/api/references/:id/captures/:captureId` | 캡처 삭제 (+ 필요 시 대표 썸네일 교체, 원본·미리보기 파일 정리) |
 | GET | `/api/references/:id/prompt` | 방식 A용 6축 프롬프트 + 이미지 목록 반환 |
 | POST | `/api/tools/parse-analysis` | 외부 AI 결과 텍스트 → 필드 자동 정리 |
-| POST | `/api/references/:id/analyze` | 방식 B AI 6축 분석 실행 |
+| POST | `/api/references/:id/analyze` | 방식 B AI 6축 분석 실행. `{mode:'empty'|'overwrite'}`(기본 `empty`), 응답에 `applied/suggestions/kept/revision/meta.images` 포함 |
+| POST | `/api/references/:id/apply-analysis` | 분석 제안 적용 (`fields`, `source`, `mode`, `model`, `label`). 적용 전 스냅샷 저장 |
+| GET | `/api/references/:id/revisions` | 이전 분석 버전 목록 (최근 12개) |
+| POST | `/api/references/:id/revisions/:revId/restore` | 이전 분석 버전으로 되돌리기 (되돌리기 전 스냅샷도 저장) |
 | GET / PUT | `/api/settings` | 설정 조회(키 마스킹) / 저장 |
 | POST | `/api/settings/test` | 제공사 연결 테스트 (입력 중 값 오버라이드 + `authType`·`oauthBaseUrl` 지원) |
 | GET | `/api/oauth/status` | OAuth 연결 상태 + 로컬 CLI(Codex/Grok/agy) 감지 결과 |
@@ -244,11 +253,11 @@ D:\Saas\Refpod\
 | POST | `/api/oauth/:provider/login/:flowId/cancel` | 진행 중인 로그인 취소 |
 | POST | `/api/oauth/:provider/import-cli` | Codex/Grok CLI 로그인 가져오기 |
 | POST | `/api/oauth/:provider/logout` | OAuth 토큰 삭제 |
-| GET | `/api/export/xlsx` | 엑셀 다운로드 (썸네일 이미지 + 6축 가이드 시트) |
-| GET | `/api/export/csv` | CSV 다운로드 (UTF-8 BOM) |
-| GET | `/api/export/tsv` | Google Sheets 붙여넣기용 TSV 텍스트 |
-| GET | `/api/backup` | ZIP 백업 다운로드 (데이터 + 미디어, API 키 제외) |
-| POST | `/api/restore` | ZIP 복원 (`multipart`, `file`, `mode=merge\|replace`) |
+| GET | `/api/export/xlsx` | 엑셀 다운로드 (썸네일 이미지 + 6축 가이드 시트). `scope=filtered`+필터 쿼리 또는 `scope=all` |
+| GET | `/api/export/csv` | CSV 다운로드 (UTF-8 BOM). 동일 `scope` 지원 |
+| GET | `/api/export/tsv` | Google Sheets 붙여넣기용 TSV 텍스트. 동일 `scope` 지원 |
+| GET | `/api/backup` | ZIP 백업 다운로드 (데이터 + 미디어, API 키 제외). 생성 시 개수·용량 한도 검증 |
+| POST | `/api/restore` | ZIP 복원 (`multipart`, `file`, `mode=merge\|replace`). 스테이징 검증 후 교체/추가 |
 | POST | `/api/system/open-folder` | 데이터 폴더 열기 (Windows 탐색기) |
 | 정적 | `/`, `/media/*` | `public/` 및 `data/media/` 제공 |
 
@@ -268,14 +277,18 @@ D:\Saas\Refpod\
 - Instagram·Threads·Xiaohongshu 등은 로그인/보안 정책으로 자동 수집이 제한될 수 있음
 
 ### 8-3. 미디어 (`server/media.js`, `server/app.js`)
-- 업로드 허용: 이미지 `png/jpg/jpeg/webp/gif`, 영상 `mp4/mov/webm/m4v`
+- 업로드 허용: 이미지 `png/jpg/jpeg/webp/gif`, 영상 `mp4/mov/webm/m4v` (확장자 기준)
 - 업로드 파일은 `data/media/`에 저장되고 `/media/<filename>`으로 제공
+- **원본 보존:** 업로드 원본은 변형 없이 저장하고 `sha256`·`size`·`mime`을 캡처에 기록. 프론트는 목록/카드용 JPEG 미리보기(`preview_<i>` 필드)만 별도 생성해 함께 보내고 서버는 `previewUrl`로 저장. AI 분석은 `previewUrl`이 있으면 우선 사용(용량 한도 회피)하고 없으면 원본 사용
 - 대표 썸네일이 비어 있으면 첫 이미지가 자동 대표가 됨 (`meta.thumbnailAuto`)
-- 캡처/레퍼런스 삭제 시 더 이상 참조되지 않는 로컬 미디어를 정리 (`pruneUnusedMedia`)
+- 캡처/레퍼런스 삭제 시 더 이상 참조되지 않는 로컬 미디어를 정리 (`pruneUnusedMedia` — `url`과 `previewUrl` 모두 확인)
+- `normalizeCapture()`: 캡처 레코드의 `id/url/type/name/addedAt/previewUrl/size/sha256/mime/sourceVideoId/timeMs/memo`를 검증·정규화 (PATCH·복원 공용)
 
 ### 8-4. 로컬 영상 프레임 캡처 (프론트)
 - 상세 드로어의 `<video>` 재생 중 `현재 프레임 캡처` 클릭
-- 브라우저 Canvas로 현재 프레임을 JPEG Blob으로 변환 → `POST /api/references/:id/media` 업로드
+- 브라우저 Canvas로 현재 프레임을 JPEG Blob으로 변환 → `captureMeta { sourceVideoId, timeMs }`와 함께 `POST /api/references/:id/media` 업로드
+- 서버는 `sourceVideoId`가 해당 레퍼런스의 실제 영상 캡처인지 확인 후 `timeMs`와 함께 저장
+- 스틸 선택 시 `원본 장면 보기 (시점)` 버튼 표시 → 원본 영상으로 전환 후 `seekStageVideo()`로 해당 시점으로 이동(허용 오차 ±0.25초, 실패 시 안내 토스트). 원본 영상이 삭제된 경우 버튼 비활성(스틸은 유지)
 - YouTube는 임베드 플레이어만 제공하며 프레임 캡처 대상에서 제외 (로컬 영상만 지원)
 - 일부 `.mov`/HEVC 코덱은 브라우저 재생 불가 → MP4(H.264)/WEBM 권장
 
@@ -305,13 +318,20 @@ D:\Saas\Refpod\
 - OpenRouter 요청에 `HTTP-Referer`, `X-Title: RefPod` 헤더 부착
 - Google 응답의 `thought` 파트는 제외하고 텍스트만 결합, `promptFeedback.blockReason` 처리
 - 연결 테스트는 짧은 프롬프트(`OK`)로 실제 호출 (maxTokens 32)
+- `collectImagesForRef()`는 전송한 이미지(`sent`: label/bytes/usedPreview)와 제외한 이미지(`skipped`: label/reason)를 함께 반환하며 분석 응답 `meta.images`·`meta.lastAnalysis`에 기록
+- 분석 결과 반영은 `server/app.js`의 `applyAnalysisToRef()` 담당 (빈 필드만 자동 적용, 기존 값은 `suggestions`로 반환, `overwrite` 모드만 덮어쓰기, 변경 시 `ref_revisions` 스냅샷)
 
 ### 8-8. 내보내기·백업 (`server/exporter.js`)
+- **범위:** `exportRefsForRequest()` — `scope=filtered`면 목록 필터(`search/source/axis/favorite/whyEmpty/sort`)로 조회한 항목만, 아니면 전체
 - **XLSX:** 원본 10개 컬럼 + 확장 8개 컬럼(제목·등록일·즐겨찾기·태그·메모·분석 방식·분석 모델·분석일), 로컬 썸네일 이미지 삽입, `6축 가이드` 시트 포함
 - **CSV:** UTF-8 BOM, Excel 호환
 - **TSV:** Google Sheets 붙여넣기용, 줄바꿈은 `\n` 문자로 치환
-- **ZIP 백업:** `references.json`, `settings-public.json`, `manifest.json`, `media/` 전체
-- **복원:** `merge`(기존에 병합) / `replace`(전체 교체), URL/미디어 스킴 검증, 존재하지 않는 로컬 미디어 참조 제거, API 키/설정은 건드리지 않음
+- **ZIP 백업:** `references.json`, `settings-public.json`, `manifest.json`(referenceCount·mediaCount·mediaBytes), `media/` 전체. 생성 시 레퍼런스 10,000개·미디어 512MB 한도 검증
+- **복원:** `merge`(기존 데이터 유지 + 백업 항목 추가, 중복 제거 없음) / `replace`(전체 교체). ZIP 512MB·압축 해제 2GB·레퍼런스 10,000개 한도 검증
+  - **스테이징:** 실제 데이터를 건드리기 전에 `data/.restore-staging-*`에 미디어를 풀고, 스테이징에 실제 파일이 있는 캡처만 유지(없는 `previewUrl` 제거)
+  - **replace:** 기존 `media/`를 `.media-old-*`로 옮기고 스테이징 폴더를 rename으로 교체 → DB 트랜잭션 실패 시 새 폴더 제거 후 기존 폴더 복원
+  - **merge:** 같은 이름의 기존 미디어는 덮어쓰지 않고 새 파일만 복사, DB 실패 시 복사한 파일 제거
+  - URL/미디어 스킴 검증, API 키/설정은 건드리지 않음, 캡처의 원본 메타·`sourceVideoId/timeMs` 유지
 
 ### 8-9. 프론트엔드 (`public/js/app.js`, `public/css/app.css`)
 - 단일 `state` 객체 기반 렌더링, 빌드 도구 없음
@@ -331,38 +351,41 @@ D:\Saas\Refpod\
 
 ## 9. 검증 현황
 
-### 9-1. API 통합 테스트 (`npm test`) — 9/9 통과
+### 9-1. API 통합 테스트 (`npm test`) — 11/11 통과
 1. 초기 시드 3건과 10개 컬럼 데이터가 준비된다
 2. 출처 자동 분류와 YouTube ID 파싱이 모든 패턴을 처리한다
 3. URL 수집: YouTube(자동 썸네일/임베드), OG 페이지, 차단 사이트 안내
 4. 미디어 업로드·자동 썸네일·캡처 삭제·파일 정리
 5. 6축 프롬프트와 수동 분석 텍스트 자동 정리
 6. 설정: 방식 A/B 전환, API 키 비노출, 제공사별 연결 테스트
-7. 방식 B: AI 6축 분석 자동 채움, 이미지 전송, 텍스트 폴백
+7. 방식 B: AI 6축 분석 자동 채움(빈 필드만), 기존 값 보호·제안·되돌리기, 이미지 전송, 텍스트 폴백
 8. 내보내기: XLSX(썸네일 삽입)·CSV·TSV
 9. ZIP 백업·복원(병합/전체 교체)과 API 키 제외
+10. OAuth 연결: Grok(디바이스 코드), ChatGPT(루프백 PKCE), Gemini(Antigravity CLI), 토큰 갱신·가져오기·백업 제외
+11. 업그레이드: 원본 보존·빠른 수집·검색/필터 내보내기·캡처 원본 이동·복원 안전성
 
 - 테스트는 `tests/.tmp/` 임시 데이터 폴더와 로컬 목 HTTP 서버를 사용하므로 외부 네트워크 불필요
-- **최근 재실행:** 2026-12-18, 9 pass / 0 fail
+- **최근 재실행:** 2026-12-18, 11 pass / 0 fail
 
-### 9-2. 브라우저 E2E (`npm run test:ui`) — 13단계 통과 (이전 세션 검증)
+### 9-2. 브라우저 E2E (`npm run test:ui`) — 13단계 통과 (2026-12-18 재검증)
 1. 홈 화면 로드 및 시드 3건 확인
-2. 빠른 수집 바에서 실제 YouTube URL 수집 → 플레이어·썸네일 확인
+2. 빠른 수집 바에서 실제 YouTube URL 수집 → 기본 "저장하고 계속"(상세 미오픈·포커스 유지) → 백그라운드 미리보기 준비 → 카드에서 상세 열기(플레이어·썸네일 확인)
 3. `Ctrl+V` 이미지 붙여넣기 → 새 Local File 레퍼런스 즉시 저장 + 필드 자동 저장
-4. 로컬 영상(MP4) 추가 → 현재 프레임 캡처 → 캡처 목록·대표 썸네일 자동 저장
+4. 로컬 영상(MP4) 추가 → 현재 프레임 캡처 → 원본 영상·시점 저장 확인 → 스틸에서 "원본 장면 보기"로 0.8초 지점 ±0.25초 이내 이동 → 캡처 목록·대표 썸네일 자동 저장
 5. 시트 뷰 전환, 10개 컬럼 표시, 셀 인라인 편집, 지갑 뷰 복귀
-6. 통합 검색, 즐겨찾기, 출처/6축 필터
+6. 통합 검색(다중 단어 AND·`#태그`), 즐겨찾기, 출처/6축 필터
 7. 설정 모달에서 OpenAI 호환 API 키·Base URL 입력 → 연결 테스트 → 저장
-8. 방식 B: AI 6축 분석 실행 → 축·키워드·이유·프롬프트·리포트 자동 채움
-9. 방식 A 전환 → 6축 프롬프트/이미지 클립보드 복사 → 외부 AI 결과 자동 정리
-10. 차단된 사이트 안내 UI + OG 이미지 자동 수집 UI
-11. 엑셀(.xlsx)·CSV·Google Sheets TSV·전체 백업 ZIP 내보내기
-12. 백업 복원 UI: 기존 데이터에 병합(8→16) 후 전체 교체(16→8)
+8. 방식 B: AI 6축 분석 실행 → 기존 값 보호(제안 패널) → 모두 적용 → 축·키워드·이유·프롬프트·리포트 자동 채움 확인
+9. 방식 A 전환 → 6축 프롬프트/이미지 클립보드 복사 → 외부 AI 결과 자동 정리(제안 → 모두 적용)
+10. 차단된 사이트 안내 UI + OG 이미지 자동 수집 UI (저장하고 계속 → 카드 열기)
+11. 엑셀(.xlsx)·CSV·Google Sheets TSV·전체 백업 ZIP 내보내기 + 검색 결과 1건만 CSV 내보내기(범위 선택 UI)
+12. 백업 복원 UI: 기존 데이터에 추가(8→16) 후 전체 교체(16→8)
 13. 다크 모드 토글 및 모바일(390px) 레이아웃 확인
 
-- E2E는 시스템 Chrome/Edge를 찾아 headless로 실행 (`tests/e2e.js` 231행). 브라우저가 없으면 실패
+- E2E는 시스템 Chrome/Edge를 찾아 headless로 실행 (`tests/e2e.js`). 브라우저가 없으면 실패
 - 앱 콘솔 오류 0건, 실패한 로컬 요청 0건 확인 (YouTube 외부 리소스 오류는 제외)
 - YouTube 수집 1건은 인터넷 연결 필요
+- **최근 재실행:** 2026-12-18, 13단계 통과
 
 ### 9-3. 기타 확인
 - `start_refpod.bat` 실제 실행·시드 생성·중복 실행 감지 확인
@@ -371,9 +394,9 @@ D:\Saas\Refpod\
 
 ---
 
-## 10. 최근 검토 사항 (아직 코드 미반영)
+## 10. 최근 검토 사항
 
-> 2026-12-17~18에 사용자 요청으로 조사한 내용입니다. **구현되지 않았고**, 다음 작업 시 참고용 결정 근거입니다.
+> 2026-12-17~18에 사용자 요청으로 조사·구현한 내용입니다. 10-1은 조사만 되어 있고, 10-2(OAuth)·10-3(업그레이드)은 구현 완료입니다.
 
 ### 10-1. 영상 분석 특화 모델 검토 (2026-12-17 기준)
 
@@ -457,14 +480,40 @@ D:\Saas\Refpod\
 
 ---
 
+### 10-3. 사용성·안전성 업그레이드 (P0/P1) — **구현 완료**
+
+사용자가 전달한 제품 리뷰(“전면 개편 대신 원본이 안전한 빠른 수집 → 필요한 장면 다시 찾기 → 현재 프로젝트에 재사용 순서로 개선”)를 반영해 2026-12-18에 구현했다.
+
+**P0 — 원본·편집·복원 보호**
+- **원본 이미지 보존:** 업로드 시 원본 바이트를 그대로 저장(`url`), 목록용 JPEG 미리보기는 `previewUrl`로 분리. `sha256`·`size`·`mime` 기록. 큰 PNG도 JPEG로 변환·축소하지 않아 투명도/해상도 유지. AI 분석은 미리보기 우선 전송
+- **사람이 편집한 분석 보호:** AI 분석·수동 자동 정리는 빈 필드만 자동 반영, 기존 값은 `suggestions`로 비교 표시 후 선택 적용(`apply-analysis`). 적용 전마다 `ref_revisions` 스냅샷 저장, 이전 버전 목록·되돌리기 UI 추가. 분석 패널에 AI에 전달/제외한 이미지와 사유 표시, 이미지 0장이면 메타데이터만 분석임을 표시
+- **복원 안전성:** 백업 생성 시 한도(10,000건·512MB) 검증, 복원은 스테이징 폴더 검증 후 교체(`replace`는 폴더 rename 스왑+실패 롤백, `merge`는 새 파일만 복사+실패 시 제거). 손상 ZIP은 400으로 거부하고 기존 데이터·미디어 유지. 병합은 중복 제거 없이 추가이며 같은 이름 파일 덮어쓰지 않음
+
+**P1 — 빠른 수집·검색·내보내기·장면 이동**
+- **빠른 수집:** URL 저장 기본이 “저장하고 계속”(즉시 응답 `background: true`, 입력 포커스 유지, 제목·썸네일은 백그라운드 보완). `저장 후 상세 열기` 체크박스로 기존 동작 선택. 중복 링크는 상세를 열지 않고 번호만 안내
+- **검색:** 다중 단어 AND, `#태그` 정확 일치, “선정 이유 없음” 필터(`whyEmpty`)
+- **내보내기 범위:** 검색·필터 결과만(`scope=filtered`) vs 전체(`scope=all`) 선택 UI. 필터가 있으면 기본이 현재 결과
+- **캡처 → 원본 장면 이동:** 프레임 캡처에 `sourceVideoId`·`timeMs` 저장, 상세 화면 “원본 장면 보기 (시점)” 버튼으로 원본 영상의 해당 시점(±0.25초)으로 이동. 새로고침·ZIP 복원 후에도 유지, 원본 영상이 삭제되면 버튼 비활성(스틸 유지). 이전 스틸은 가짜 링크를 만들지 않음
+- **P2 일부:** 캡처별 짧은 메모(`capture.memo`) 입력
+
+**검증:** `tests/api.test.js` 7·10번을 비파괴 동작에 맞게 갱신하고 11번(원본 보존·빠른 수집·검색·필터 내보내기·캡처 원본 이동·복원 안전성)을 추가해 11/11 통과. `tests/e2e.js` 2·4·6·8·9·10·11단계를 새 동작에 맞게 갱신(캡처→원본 이동 ±0.25초, 제안 적용, 필터 내보내기 포함)해 13단계 통과.
+
+**리뷰에서 보류한 항목:** 별도 인박스 화면, 전면 UI 개편, 한국어 형태소 검색, 팝업 의존 흐름, YouTube 프레임 캡처·타임라인 편집기, 프로젝트 보드(추후 P2)
+
+---
+
 ## 11. 알려진 제약 및 주의사항
 
 - **차단 사이트:** Instagram·Threads·Xiaohongshu·TikTok 등은 로그인/보안 정책으로 OG 수집이 실패할 수 있음 → 오류 대신 안내 + `Ctrl+V` 첨부 유도
 - **YouTube:** 임베드 재생은 인터넷 필요, 프레임 캡처는 로컬 영상만 지원. 외부 리소스 콘솔 오류는 앱 오류로 간주하지 않음
 - **영상 코덱:** 브라우저가 지원하지 않는 `.mov`/HEVC 등은 재생 불가 → MP4(H.264)/WEBM 권장
-- **AI 분석 입력:** 썸네일+이미지 캡처 최대 6장, 총 13MB·장당 4.5MB 제한. 영상·오디오 원본은 전송하지 않음
+- **AI 분석 입력:** 썸네일+이미지 캡처 최대 6장, 총 13MB·장당 4.5MB 제한. 큰 이미지는 `previewUrl`(최대 1280px JPEG)을 우선 전송하므로 한도에 걸리는 경우가 줄지만, 미리보기가 없는 기존/원격 이미지는 원본 크기 기준으로 제한될 수 있음. 영상·오디오 원본은 전송하지 않음
+- **분석 보호 기본값:** AI 분석은 기존 값이 있는 필드를 자동으로 덮어쓰지 않음(제안으로 남김). 전체 덮어쓰기가 필요하면 제안 패널에서 “모두 적용”을 누르거나 API `mode: 'overwrite'` 사용. 변경 전 스냅샷은 레퍼런스당 최근 12개만 보관하며 ZIP 백업에는 포함되지 않음
+- **원본 보존과 용량:** 업로드 원본을 변형하지 않으므로 고해상도 PNG 여러 장을 넣으면 `data/media/` 용량이 커짐(미리보기 파일이 추가로 생성됨). 백업 한도는 미디어 512MB
+- **복원 병합:** `merge`는 중복 제거 없이 모든 백업 항목을 새 레퍼런스로 추가함(같은 이름의 미디어 파일은 재사용). 복원 중 실패하면 스테이징/기존 폴더 복원을 시도하지만, 디스크 가득참 등 OS 수준 오류에서는 수동 확인이 필요할 수 있음
+- **캡처 원본 이동:** 로컬 영상 프레임 캡처에만 적용(YouTube 미지원). 이동 정확도는 브라우저 영상 시킹 성능에 따라 ±0.25초 수준
 - **모델 기본값:** UI 목록이 2025~2026 초 모델 기준으로 오래됨. 최신 모델은 직접 입력 가능
-- **보안:** 서버는 `127.0.0.1` 바인딩, 인증 없음(1인 로컬 PC 전용). `data/config.json`의 API 키는 평문이므로 `data/` 폴더 공유·커밋 금지 (`data/`는 gitignore)
+- **보안:** 서버는 `127.0.0.1` 바인딩, 인증 없음(1인 로컬 PC 전용). **외부에 공개 배포하려면 인증·HTTPS·바인딩 설정이 별도로 필요하며, 현재 코드에는 인증 기능이 없음.** `data/config.json`의 API 키·OAuth 토큰은 평문이므로 `data/` 폴더 공유·커밋 금지 (`data/`는 gitignore)
 - **백업:** ZIP에 API 키·`config.json` 미포함, 복원 시 현재 PC 설정 유지
 - **Node 버전:** 22.5 미만은 `node:sqlite` 미지원으로 실행 불가 (`index.js`·bat에서 체크)
 - **테스트 의존성:** `npm run test:ui`는 시스템 Chrome/Edge 필요, YouTube 수집 단계는 인터넷 필요
@@ -477,16 +526,18 @@ D:\Saas\Refpod\
 
 ### P0 — 바로 할 수 있는 것
 1. **제공사 기본 모델 목록 최신화** (API 키 경로 기본값 `gpt-4.1`, `gemini-2.5-flash`, `claude-sonnet-4-5`, `openai/gpt-4o`가 구세대. OAuth 경로는 최신 모델 목록 반영됨. 직접 입력 기능 유지)
+2. **외부 접속(배포) 준비:** 현재 RefPod은 로컬 `127.0.0.1` + `node:sqlite` + 로컬 `data/media/` 구조라 정적 호스팅(Firebase Hosting)에는 그대로 올릴 수 없음. 배포하려면 ① 인증(비밀번호/토큰) 추가, ② 영속 볼륨이 있는 컨테이너 호스팅(Cloud Run + 볼륨/GCS, Fly.io/Render/Railway + 디스크, VPS 등) 또는 ③ DB·미디어를 외부 스토리지로 이전 중 선택 필요. 자세한 검토는 배포 검토 메모 참고
 
 ### P1 — 기능 확장
-2. **영상 원본 분석 옵션:** Gemini Files API/YouTube URL 기반 영상 분석을 방식 B에 추가. 비용·토큰 가드, 실패 시 이미지 프레임 분석 폴백, 설정 UI에 사용 여부·모델 선택 추가
-3. **YouTube 프레임 캡처 보조:** 서버 ffmpeg 없이 가능한 범위(예: 사용자가 스크린샷 붙여넣기) 명확화 또는 선택적 ffmpeg 연동 검토
-4. **리포트 템플릿·내보내기 개선:** 필요 시 Notion/Google Docs용 마크다운 복사 등
+3. **영상 원본 분석 옵션:** Gemini Files API/YouTube URL 기반 영상 분석을 방식 B에 추가. 비용·토큰 가드, 실패 시 이미지 프레임 분석 폴백, 설정 UI에 사용 여부·모델 선택 추가
+4. **YouTube 프레임 캡처 보조:** 서버 ffmpeg 없이 가능한 범위(예: 사용자가 스크린샷 붙여넣기) 명확화 또는 선택적 ffmpeg 연동 검토
+5. **리포트 템플릿·내보내기 개선:** 필요 시 Notion/Google Docs용 마크다운 복사 등
 
 ### P2 — 선택·실험
-5. **OAuth 안정성 보강:** OAuth 엔드포인트·모델명 변경 모니터링, 401 시 재로그인 유도 UI(현재 `needsReauth` 표시 저장), Antigravity CLI 버전 변화 대응
-6. **Vertex AI 서비스 계정 지원:** 기업/고급 사용자용 선택지
-7. **다중 사용자·동기화:** 현재 로컬 1인 전용 설계이므로 요구사항 재정의 필요
+6. **프로젝트 보드:** 레퍼런스를 프로젝트별로 묶어 재사용하는 화면(리뷰 P2 항목, 보류)
+7. **OAuth 안정성 보강:** OAuth 엔드포인트·모델명 변경 모니터링, 401 시 재로그인 유도 UI(현재 `needsReauth` 표시 저장), Antigravity CLI 버전 변화 대응
+8. **Vertex AI 서비스 계정 지원:** 기업/고급 사용자용 선택지
+9. **다중 사용자·동기화:** 현재 로컬 1인 전용 설계이므로 요구사항 재정의 필요
 
 ---
 
@@ -499,6 +550,7 @@ D:\Saas\Refpod\
 | 2026-12-18 | OAuth 연결(GPT·Gemini·Grok) 가능성 조사 — 공식 OAuth 부재·CLI 토큰 재사용 위험 확인, API 키 유지 + xAI 제공사 추가 권장 (코드 미반영) |
 | 2026-12-18 | 인수인계서(`HANDOVER.md`) 작성, `npm test` 9/9 재확인 |
 | 2026-12-17 | xAI(Grok) API 키 제공사 추가 + **OAuth 로그인 연결 구현**(OpenAI Codex 루프백 PKCE, xAI 디바이스 코드, Google Antigravity CLI 브리지, CLI 로그인 가져오기, 토큰 자동 갱신). 테스트 10/10·E2E 13단계 통과, 세 제공사 실측 연결 테스트 OK, `data/config.json` 세 제공사 OAuth 연결 완료 |
+| 2026-12-18 | **사용성·안전성 업그레이드(P0/P1)**: 원본 이미지 보존(해시·미리보기 분리), 분석 비파괴 적용(제안·이전 버전 되돌리기·전송 이미지 표시), 스테이징 복원, 빠른 수집(저장하고 계속), 검색 AND·`#태그`·이유 없음 필터, 필터 범위 내보내기, 캡처→원본 영상 장면 이동. 테스트 11/11·E2E 13단계 통과, README/HANDOVER 갱신 |
 
 ---
 
@@ -533,7 +585,8 @@ D:\Saas\Refpod\
 
 - [ ] `D:\Saas\Refpod` 폴더와 `node_modules` 존재 확인
 - [ ] `start_refpod.bat` 실행 → `http://127.0.0.1:4310` 열림 확인
-- [ ] `npm test` 10/10 통과 확인
+- [ ] `npm test` 11/11 통과 확인
+- [ ] `npm run test:ui` 13단계 통과 확인 (Chrome/Edge, 인터넷 필요)
 - [ ] `data/config.json`의 AI 연결 상태 확인 (현재 openai/google/xai 모두 OAuth 연결됨. 토큰이 만료되면 설정 → AI 연결에서 다시 로그인하거나 CLI 가져오기)
 - [ ] `data/` 폴더를 Git/외부 공유하지 않도록 주의
 - [ ] 다음 작업 전 이 문서 10절(모델·OAuth 검토)과 12절(우선순위) 확인

@@ -7,7 +7,22 @@ const ExcelJS = require('exceljs');
 const AdmZip = require('adm-zip');
 const { sourceLabel, SOURCE_KEYS } = require('./sources');
 const { AXES, axisLabel, normalizeAxes } = require('./prompt');
-const { mediaUrlToFilePath, IMAGE_EXT_MIME } = require('./media');
+const { mediaUrlToFilePath, IMAGE_EXT_MIME, normalizeCapture } = require('./media');
+
+const MAX_BACKUP_REFS = 10000;
+const MAX_BACKUP_BYTES = 512 * 1024 * 1024;
+const MAX_RESTORE_UNCOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024;
+
+function backupError(message, code = 'BACKUP_TOO_LARGE', status = 400) {
+  const err = new Error(message);
+  err.code = code;
+  err.status = status;
+  return err;
+}
+
+function formatMegabytes(bytes) {
+  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+}
 
 const BASE_COLUMNS = [
   { header: 'No.', key: 'no', width: 6 },
@@ -317,11 +332,44 @@ function buildBackupZip({ db, configStore, mediaDir }) {
   const zip = new AdmZip();
   const refs = db.listAllRefs();
   const exportedAt = new Date().toISOString();
+
+  // 복원 측과 동일한 한도를 백업 생성 시점에도 검증한다.
+  if (refs.length > MAX_BACKUP_REFS) {
+    throw backupError(
+      `레퍼런스가 ${refs.length.toLocaleString('ko-KR')}개로 복원 한도(10,000개)를 초과해 백업할 수 없어요.`
+    );
+  }
+  const mediaFiles = [];
+  let mediaBytes = 0;
+  try {
+    for (const name of fs.readdirSync(mediaDir)) {
+      if (name.startsWith('.')) continue;
+      const filePath = path.join(mediaDir, name);
+      try {
+        const stat = fs.statSync(filePath);
+        if (!stat.isFile()) continue;
+        mediaFiles.push({ name, filePath, size: stat.size });
+        mediaBytes += stat.size;
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // media dir may be empty
+  }
+  if (mediaBytes > MAX_BACKUP_BYTES) {
+    throw backupError(
+      `미디어 총 용량이 ${formatMegabytes(mediaBytes)}로 백업 한도(${formatMegabytes(MAX_BACKUP_BYTES)})를 초과했어요. 용량이 큰 영상을 정리한 뒤 다시 시도해 주세요.`
+    );
+  }
+
   const manifest = {
     app: 'RefPod',
     formatVersion: 1,
     exportedAt,
     referenceCount: refs.length,
+    mediaCount: mediaFiles.length,
+    mediaBytes,
     includesApiKeys: false,
     note: 'API 키는 보안상 백업에 포함되지 않습니다. 복원 후 설정에서 다시 입력해 주세요.',
   };
@@ -333,25 +381,25 @@ function buildBackupZip({ db, configStore, mediaDir }) {
   );
 
   let mediaCount = 0;
-  try {
-    for (const name of fs.readdirSync(mediaDir)) {
-      if (name.startsWith('.')) continue;
-      const filePath = path.join(mediaDir, name);
-      try {
-        const stat = fs.statSync(filePath);
-        if (!stat.isFile()) continue;
-        zip.addLocalFile(filePath, 'media', name);
-        mediaCount += 1;
-      } catch {
-        // ignore
-      }
+  for (const file of mediaFiles) {
+    try {
+      zip.addLocalFile(file.filePath, 'media', file.name);
+      mediaCount += 1;
+    } catch {
+      // ignore unreadable file
     }
-  } catch {
-    // media dir may be empty
   }
   manifest.mediaCount = mediaCount;
   zip.updateFile('manifest.json', Buffer.from(JSON.stringify(manifest, null, 2), 'utf8'));
   return { buffer: zip.toBuffer(), manifest };
+}
+
+function safeRemoveDir(dir) {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // ignore cleanup failure
+  }
 }
 
 function restoreBackupZip(buffer, options) {
@@ -361,6 +409,13 @@ function restoreBackupZip(buffer, options) {
     err.code = 'VALIDATION_ERROR';
     err.status = 400;
     throw err;
+  }
+  if (!Buffer.isBuffer(buffer) || buffer.length > MAX_BACKUP_BYTES) {
+    throw backupError(
+      `백업 파일이 너무 커요. 복원할 수 있는 최대 크기는 ${formatMegabytes(MAX_BACKUP_BYTES)}예요.`,
+      'BACKUP_TOO_LARGE',
+      413
+    );
   }
   let zip;
   try {
@@ -393,7 +448,7 @@ function restoreBackupZip(buffer, options) {
     err.status = 400;
     throw err;
   }
-  if (rawRefs.length > 10000) {
+  if (rawRefs.length > MAX_BACKUP_REFS) {
     const err = new Error('한 번에 복원할 수 있는 레퍼런스 수(10,000개)를 초과했어요.');
     err.code = 'VALIDATION_ERROR';
     err.status = 400;
@@ -405,98 +460,197 @@ function restoreBackupZip(buffer, options) {
     const m = entry.entryName.match(/^media\/([A-Za-z0-9._-]+)$/);
     return Boolean(m) && m[1] !== '.' && m[1] !== '..';
   });
+  let uncompressedTotal = 0;
+  for (const entry of mediaEntries) {
+    uncompressedTotal += Number(entry.header && entry.header.size) || 0;
+  }
+  if (uncompressedTotal > MAX_RESTORE_UNCOMPRESSED_BYTES) {
+    throw backupError('백업 안의 미디어 용량이 너무 커서 복원할 수 없어요.', 'BACKUP_TOO_LARGE', 400);
+  }
 
-  fs.mkdirSync(mediaDir, { recursive: true });
+  // 1단계: 실제 데이터는 건드리지 않고 임시 스테이징 폴더에 미디어를 모두 풀어 검증한다.
+  const resolvedMediaDir = path.resolve(mediaDir);
+  const stagingRoot = path.join(
+    path.dirname(resolvedMediaDir),
+    `.restore-staging-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`
+  );
+  const stagingMedia = path.join(stagingRoot, 'media');
+  fs.mkdirSync(stagingMedia, { recursive: true });
+
   let mediaRestored = 0;
-  const restored = db.transaction(() => {
+  try {
+    for (const entry of mediaEntries) {
+      const name = entry.entryName.slice('media/'.length);
+      const target = path.resolve(stagingMedia, name);
+      if (!target.startsWith(path.resolve(stagingMedia) + path.sep)) continue;
+      fs.writeFileSync(target, entry.getData());
+    }
+    mediaRestored = fs.readdirSync(stagingMedia).length;
+  } catch (err) {
+    safeRemoveDir(stagingRoot);
+    const wrapped = new Error('백업 미디어를 임시 폴더에 푸는 중 문제가 발생했어요. 기존 데이터는 그대로 유지됐어요.');
+    wrapped.code = 'RESTORE_STAGING_FAILED';
+    wrapped.status = 500;
+    wrapped.detail = err && err.message;
+    throw wrapped;
+  }
+
+  const isSafeHttp = (u) => /^https?:\/\//i.test(String(u || ''));
+  const isSafeMedia = (u) => /^\/media\/[A-Za-z0-9._-]+$/.test(String(u || '')) || isSafeHttp(u);
+  const stagedExists = (u) => {
+    if (!String(u || '').startsWith('/media/')) return isSafeHttp(u);
+    const fp = mediaUrlToFilePath(u, stagingMedia);
+    return Boolean(fp) && fs.existsSync(fp);
+  };
+
+  // 2단계: 복원할 레코드를 미리 정규화한다. (스테이징에 실제 파일이 있는 캡처만 유지)
+  const ordered = rawRefs
+    .map((raw, index) => ({ raw, index }))
+    .sort((a, b) => {
+      const na = a.raw && Number.isFinite(Number(a.raw.no)) ? Number(a.raw.no) : a.index + 1;
+      const nb = b.raw && Number.isFinite(Number(b.raw.no)) ? Number(b.raw.no) : b.index + 1;
+      return na - nb || a.index - b.index;
+    })
+    .map((item) => item.raw);
+
+  const normalizedRefs = [];
+  for (const raw of ordered) {
+    if (!raw || typeof raw !== 'object') continue;
+    const captures = Array.isArray(raw.captures)
+      ? raw.captures
+          .map((c) => normalizeCapture(c))
+          .filter((c) => c && stagedExists(c.url))
+          .map((c) => {
+            if (c.previewUrl && !stagedExists(c.previewUrl)) delete c.previewUrl;
+            return c;
+          })
+      : [];
+    let thumbnail = typeof raw.thumbnail === 'string' && isSafeMedia(raw.thumbnail) ? raw.thumbnail : '';
+    if (thumbnail.startsWith('/media/') && !stagedExists(thumbnail)) thumbnail = '';
+    normalizedRefs.push({
+      source: SOURCE_KEYS.includes(raw.source) ? raw.source : 'other',
+      url: isSafeHttp(raw.url) ? raw.url : '',
+      title: typeof raw.title === 'string' ? raw.title : '',
+      thumbnail,
+      captures,
+      axes: normalizeAxes(raw.axes || []),
+      keywords: typeof raw.keywords === 'string' ? raw.keywords : '',
+      why: typeof raw.why === 'string' ? raw.why : '',
+      prompt_directive: typeof raw.prompt_directive === 'string' ? raw.prompt_directive : '',
+      report: typeof raw.report === 'string' ? raw.report : '',
+      memo: typeof raw.memo === 'string' ? raw.memo : '',
+      tags: Array.isArray(raw.tags) ? raw.tags.filter((t) => typeof t === 'string').slice(0, 30) : [],
+      favorite: Boolean(raw.favorite),
+      analysis_mode: typeof raw.analysis_mode === 'string' ? raw.analysis_mode : '',
+      analysis_model: typeof raw.analysis_model === 'string' ? raw.analysis_model : '',
+      analyzed_at: typeof raw.analyzed_at === 'string' ? raw.analyzed_at : '',
+      meta: raw.meta && typeof raw.meta === 'object' && !Array.isArray(raw.meta) ? raw.meta : {},
+      created_at: typeof raw.created_at === 'string' ? raw.created_at : new Date().toISOString(),
+      updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : new Date().toISOString(),
+    });
+  }
+
+  const insertAll = () => {
+    let imported = 0;
+    for (const data of normalizedRefs) {
+      db.createRef(data);
+      imported += 1;
+    }
+    return imported;
+  };
+
+  fs.mkdirSync(resolvedMediaDir, { recursive: true });
+  let imported = 0;
+  let addedFiles = [];
+  let oldMediaBackup = null;
+  let swapped = false;
+
+  try {
     if (mode === 'replace') {
-      db.deleteAllRefs();
+      // 3단계(교체): 기존 미디어 폴더를 옆으로 치워 두고 스테이징 폴더를 원자적으로 바꿔 끼운다.
+      const oldDir = path.join(
+        path.dirname(resolvedMediaDir),
+        `.media-old-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`
+      );
+      if (fs.existsSync(resolvedMediaDir)) {
+        fs.renameSync(resolvedMediaDir, oldDir);
+        oldMediaBackup = oldDir;
+      }
       try {
-        for (const name of fs.readdirSync(mediaDir)) {
-          const fp = path.join(mediaDir, name);
+        fs.renameSync(stagingMedia, resolvedMediaDir);
+        swapped = true;
+      } catch (err) {
+        if (oldMediaBackup) {
           try {
-            if (fs.statSync(fp).isFile()) fs.unlinkSync(fp);
+            fs.renameSync(oldMediaBackup, resolvedMediaDir);
+          } catch {
+            // ignore
+          }
+          oldMediaBackup = null;
+        }
+        throw err;
+      }
+      try {
+        imported = db.transaction(() => {
+          db.deleteAllRefs();
+          return insertAll();
+        });
+      } catch (err) {
+        // DB 실패 시 새 미디어 폴더를 걷어내고 기존 폴더를 되돌린다.
+        safeRemoveDir(resolvedMediaDir);
+        if (oldMediaBackup) {
+          try {
+            fs.renameSync(oldMediaBackup, resolvedMediaDir);
+          } catch {
+            // ignore
+          }
+          oldMediaBackup = null;
+        }
+        swapped = false;
+        throw err;
+      }
+      if (oldMediaBackup) {
+        safeRemoveDir(oldMediaBackup);
+        oldMediaBackup = null;
+      }
+      safeRemoveDir(stagingRoot);
+    } else {
+      // 3단계(병합): 새 파일만 복사한 뒤 DB에 추가. 실패하면 새로 쓴 파일만 되돌린다.
+      const stagedNames = fs.readdirSync(stagingMedia);
+      for (const name of stagedNames) {
+        const target = path.join(resolvedMediaDir, name);
+        if (fs.existsSync(target)) continue; // 같은 이름의 기존 파일은 덮어쓰지 않는다.
+        fs.copyFileSync(path.join(stagingMedia, name), target);
+        addedFiles.push(target);
+      }
+      try {
+        imported = db.transaction(() => insertAll());
+      } catch (err) {
+        for (const fp of addedFiles) {
+          try {
+            fs.unlinkSync(fp);
           } catch {
             // ignore
           }
         }
-      } catch {
-        // ignore
+        addedFiles = [];
+        throw err;
       }
+      safeRemoveDir(stagingRoot);
     }
-    for (const entry of mediaEntries) {
-      const name = entry.entryName.slice('media/'.length);
-      const target = path.resolve(mediaDir, name);
-      const root = path.resolve(mediaDir) + path.sep;
-      if (!target.startsWith(root)) continue;
-      fs.writeFileSync(target, entry.getData());
-      mediaRestored += 1;
+  } catch (err) {
+    if (!swapped) safeRemoveDir(stagingRoot);
+    if (err && !err.status) {
+      err.status = 500;
+      if (!err.code) err.code = 'RESTORE_FAILED';
     }
-
-    // 백업의 references.json은 원래 No. 순서(id 오름차순)로 저장되어 있으므로 그 순서를 그대로 보존한다.
-    const ordered = rawRefs
-      .map((raw, index) => ({ raw, index }))
-      .sort((a, b) => {
-        const na = a.raw && Number.isFinite(Number(a.raw.no)) ? Number(a.raw.no) : a.index + 1;
-        const nb = b.raw && Number.isFinite(Number(b.raw.no)) ? Number(b.raw.no) : b.index + 1;
-        return na - nb || a.index - b.index;
-      })
-      .map((item) => item.raw);
-    const isSafeHttp = (u) => /^https?:\/\//i.test(String(u || ''));
-    const isSafeMedia = (u) => /^\/media\/[A-Za-z0-9._-]+$/.test(String(u || '')) || isSafeHttp(u);
-    let imported = 0;
-    for (const raw of ordered) {
-      if (!raw || typeof raw !== 'object') continue;
-      const captures = Array.isArray(raw.captures)
-        ? raw.captures
-            .filter((c) => c && typeof c === 'object' && typeof c.url === 'string' && c.url && isSafeMedia(c.url))
-            .map((c) => ({
-              id: typeof c.id === 'string' && c.id ? c.id : 'cap_' + crypto.randomUUID().slice(0, 10),
-              url: c.url,
-              type: c.type === 'video' ? 'video' : 'image',
-              name: typeof c.name === 'string' ? c.name.slice(0, 300) : '',
-              addedAt: typeof c.addedAt === 'string' ? c.addedAt : new Date().toISOString(),
-            }))
-        : [];
-      const localExists = (u) => {
-        if (!u.startsWith('/media/')) return isSafeHttp(u);
-        const fp = mediaUrlToFilePath(u, mediaDir);
-        return Boolean(fp) && fs.existsSync(fp);
-      };
-      const validCaptures = captures.filter((c) => localExists(c.url));
-      let thumbnail = typeof raw.thumbnail === 'string' && isSafeMedia(raw.thumbnail) ? raw.thumbnail : '';
-      if (thumbnail.startsWith('/media/') && !localExists(thumbnail)) thumbnail = '';
-
-      db.createRef({
-        source: SOURCE_KEYS.includes(raw.source) ? raw.source : 'other',
-        url: isSafeHttp(raw.url) ? raw.url : '',
-        title: typeof raw.title === 'string' ? raw.title : '',
-        thumbnail,
-        captures: validCaptures,
-        axes: normalizeAxes(raw.axes || []),
-        keywords: typeof raw.keywords === 'string' ? raw.keywords : '',
-        why: typeof raw.why === 'string' ? raw.why : '',
-        prompt_directive: typeof raw.prompt_directive === 'string' ? raw.prompt_directive : '',
-        report: typeof raw.report === 'string' ? raw.report : '',
-        memo: typeof raw.memo === 'string' ? raw.memo : '',
-        tags: Array.isArray(raw.tags) ? raw.tags.filter((t) => typeof t === 'string').slice(0, 30) : [],
-        favorite: Boolean(raw.favorite),
-        analysis_mode: typeof raw.analysis_mode === 'string' ? raw.analysis_mode : '',
-        analysis_model: typeof raw.analysis_model === 'string' ? raw.analysis_model : '',
-        analyzed_at: typeof raw.analyzed_at === 'string' ? raw.analyzed_at : '',
-        meta: raw.meta && typeof raw.meta === 'object' && !Array.isArray(raw.meta) ? raw.meta : {},
-        created_at: typeof raw.created_at === 'string' ? raw.created_at : new Date().toISOString(),
-        updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : new Date().toISOString(),
-      });
-      imported += 1;
-    }
-    return imported;
-  });
+    throw err;
+  }
 
   db.setMeta('seeded', '1');
   return {
     mode,
-    imported: restored,
+    imported,
     mediaRestored,
     total: db.countRefs(),
   };
@@ -515,4 +669,6 @@ module.exports = {
   buildXlsx,
   buildBackupZip,
   restoreBackupZip,
+  MAX_BACKUP_REFS,
+  MAX_BACKUP_BYTES,
 };

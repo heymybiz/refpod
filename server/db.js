@@ -107,6 +107,16 @@ function createDatabase(dataDir) {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS ref_revisions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ref_id INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      source TEXT NOT NULL DEFAULT '',
+      label TEXT NOT NULL DEFAULT '',
+      model TEXT NOT NULL DEFAULT '',
+      fields TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE INDEX IF NOT EXISTS idx_ref_revisions_ref ON ref_revisions(ref_id, id DESC);
   `);
 
   const baseSelect =
@@ -147,7 +157,9 @@ function createDatabase(dataDir) {
     const params = [];
     const search = String(filters.search || '').trim();
     if (search) {
-      const like = `%${escapeLike(search)}%`;
+      // 여러 단어는 AND 조건: 모든 단어가 어느 한 필드에라도 포함되어야 함.
+      // '#태그' 토큰은 태그 배열에서 정확히 일치하는 항목만 찾음.
+      const tokens = search.split(/\s+/).filter(Boolean).slice(0, 8);
       const cols = [
         'r.title',
         'r.keywords',
@@ -158,10 +170,19 @@ function createDatabase(dataDir) {
         'r.tags',
         'r.url',
       ];
-      where.push(
-        '(' + cols.map((c) => `${c} LIKE ? ESCAPE '\\'`).join(' OR ') + ')'
-      );
-      for (let i = 0; i < cols.length; i++) params.push(like);
+      for (const token of tokens) {
+        if (token.startsWith('#') && token.replace(/^#+/, '').length > 0) {
+          const tag = token.replace(/^#+/, '');
+          where.push(
+            "EXISTS (SELECT 1 FROM json_each(r.tags) WHERE json_each.value = ? COLLATE NOCASE)"
+          );
+          params.push(tag);
+        } else {
+          const like = `%${escapeLike(token)}%`;
+          where.push('(' + cols.map((c) => `${c} LIKE ? ESCAPE '\\'`).join(' OR ') + ')');
+          for (let i = 0; i < cols.length; i++) params.push(like);
+        }
+      }
     }
     if (filters.source && filters.source !== 'all') {
       if (!SOURCE_KEYS.includes(filters.source)) {
@@ -183,6 +204,9 @@ function createDatabase(dataDir) {
     }
     if (filters.favorite === true || filters.favorite === '1' || filters.favorite === 'true') {
       where.push('r.favorite = 1');
+    }
+    if (filters.whyEmpty === true || filters.whyEmpty === '1' || filters.whyEmpty === 'true') {
+      where.push("TRIM(COALESCE(r.why, '')) = ''");
     }
 
     const orderMap = {
@@ -347,6 +371,87 @@ function createDatabase(dataDir) {
     return Number(db.prepare('SELECT COUNT(*) AS c FROM refs').get().c);
   }
 
+  /* ------------------------------ Revisions ------------------------------ */
+
+  const REVISION_FIELDS = [
+    'axes',
+    'keywords',
+    'why',
+    'prompt_directive',
+    'report',
+    'analysis_mode',
+    'analysis_model',
+    'analyzed_at',
+  ];
+
+  function pickRevisionFields(ref) {
+    const fields = {};
+    for (const key of REVISION_FIELDS) {
+      if (key === 'axes') fields.axes = Array.isArray(ref.axes) ? [...ref.axes] : [];
+      else fields[key] = ref[key] || '';
+    }
+    return fields;
+  }
+
+  function mapRevision(row) {
+    if (!row) return null;
+    return {
+      id: Number(row.id),
+      refId: Number(row.ref_id),
+      createdAt: row.created_at || '',
+      source: row.source || '',
+      label: row.label || '',
+      model: row.model || '',
+      fields: parseJson(row.fields, {}),
+    };
+  }
+
+  function addRevision(refId, options = {}) {
+    const numId = Number(refId);
+    const existing = getRef(numId);
+    if (!existing) return null;
+    const fields =
+      options.fields && typeof options.fields === 'object' ? options.fields : pickRevisionFields(existing);
+    const info = db
+      .prepare(
+        'INSERT INTO ref_revisions (ref_id, created_at, source, label, model, fields) VALUES (?, ?, ?, ?, ?, ?)'
+      )
+      .run(
+        numId,
+        nowIso(),
+        typeof options.source === 'string' ? options.source : '',
+        typeof options.label === 'string' ? options.label : '',
+        typeof options.model === 'string' ? options.model : '',
+        JSON.stringify(fields)
+      );
+    const newId = Number(info.lastInsertRowid);
+    try {
+      db.prepare(
+        'DELETE FROM ref_revisions WHERE ref_id = ? AND id NOT IN (SELECT id FROM ref_revisions WHERE ref_id = ? ORDER BY id DESC LIMIT 12)'
+      ).run(numId, numId);
+    } catch {
+      // ignore pruning errors
+    }
+    const row = db.prepare('SELECT * FROM ref_revisions WHERE id = ?').get(newId);
+    return mapRevision(row);
+  }
+
+  function listRevisions(refId, limit = 12) {
+    const numId = Number(refId);
+    const lim = Math.max(1, Math.min(50, Number(limit) || 12));
+    const rows = db
+      .prepare('SELECT * FROM ref_revisions WHERE ref_id = ? ORDER BY id DESC LIMIT ?')
+      .all(numId, lim);
+    return rows.map(mapRevision);
+  }
+
+  function getRevision(refId, revId) {
+    const row = db
+      .prepare('SELECT * FROM ref_revisions WHERE ref_id = ? AND id = ?')
+      .get(Number(refId), Number(revId));
+    return mapRevision(row);
+  }
+
   function close() {
     try {
       db.close();
@@ -372,8 +477,12 @@ function createDatabase(dataDir) {
     getFacets,
     transaction,
     countRefs,
+    pickRevisionFields,
+    addRevision,
+    listRevisions,
+    getRevision,
     close,
   };
 }
 
-module.exports = { createDatabase, nowIso };
+module.exports = { createDatabase, nowIso, REVISION_FIELDS: ['axes', 'keywords', 'why', 'prompt_directive', 'report', 'analysis_mode', 'analysis_model', 'analyzed_at'] };

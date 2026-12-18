@@ -29,7 +29,7 @@ const MAX_UPLOAD_MB = 400;
 const state = {
   items: [],
   facets: { total: 0, favorites: 0, analyzed: 0, sources: {}, axes: {} },
-  filters: { search: '', source: 'all', axis: 'all', favorite: false, sort: 'newest' },
+  filters: { search: '', source: 'all', axis: 'all', favorite: false, whyEmpty: false, sort: 'newest' },
   view: localStorage.getItem('refpod-view') === 'sheet' ? 'sheet' : 'wallet',
   settings: null,
   health: null,
@@ -41,6 +41,7 @@ const state = {
   collecting: false,
   quickBusy: false,
   exportOpen: false,
+  exportScope: 'all',
   dragDepth: 0,
   pendingSheetRefresh: false,
 };
@@ -50,6 +51,48 @@ let quietRefreshTimer = null;
 let searchDebounceTimer = null;
 let axisPopoverState = null;
 let toastCounter = 0;
+let pendingRefreshTimers = [];
+
+const ANALYSIS_FIELD_LABELS = {
+  axes: '대표 축',
+  keywords: '핵심 키워드',
+  why: '왜 골랐나',
+  prompt_directive: '프롬프트 지시어',
+  report: 'AI 분석 리포트',
+};
+
+function formatTimeMs(ms) {
+  const total = Math.max(0, Number(ms) || 0) / 1000;
+  const m = Math.floor(total / 60);
+  const s = total - m * 60;
+  return `${m}:${s.toFixed(1).padStart(4, '0')}`;
+}
+
+function previewSrcFor(ref, url) {
+  if (!url) return '';
+  const cap = (ref.captures || []).find((c) => c.url === url && c.previewUrl);
+  return cap ? cap.previewUrl : url;
+}
+
+function clearPendingRefreshTimers() {
+  for (const t of pendingRefreshTimers) clearTimeout(t);
+  pendingRefreshTimers = [];
+}
+
+function schedulePendingRefresh() {
+  clearPendingRefreshTimers();
+  for (const ms of [1200, 3000, 6000, 10000]) {
+    pendingRefreshTimers.push(
+      setTimeout(() => {
+        if (hasActiveInlineEdit()) {
+          state.pendingSheetRefresh = true;
+          return;
+        }
+        loadReferences({ silent: true });
+      }, ms)
+    );
+  }
+}
 
 function pad2(n) {
   return String(n).padStart(2, '0');
@@ -232,6 +275,7 @@ function filterQueryString() {
   if (state.filters.source !== 'all') params.set('source', state.filters.source);
   if (state.filters.axis !== 'all') params.set('axis', state.filters.axis);
   if (state.filters.favorite) params.set('favorite', '1');
+  if (state.filters.whyEmpty) params.set('whyEmpty', '1');
   params.set('sort', state.filters.sort);
   return params.toString();
 }
@@ -423,6 +467,11 @@ function renderChips() {
     const use = favBtn.querySelector('use');
     if (use) use.setAttribute('href', state.filters.favorite ? '#i-star-fill' : '#i-star');
   }
+  const whyBtn = $('#whyEmptyFilter');
+  if (whyBtn) {
+    whyBtn.classList.toggle('active', Boolean(state.filters.whyEmpty));
+    whyBtn.setAttribute('aria-pressed', state.filters.whyEmpty ? 'true' : 'false');
+  }
   const searchInput = $('#searchInput');
   if (searchInput && searchInput.value !== state.filters.search) searchInput.value = state.filters.search;
   const clearBtn = $('#searchClear');
@@ -436,7 +485,8 @@ function hasActiveFilters() {
     state.filters.search ||
       state.filters.source !== 'all' ||
       state.filters.axis !== 'all' ||
-      state.filters.favorite
+      state.filters.favorite ||
+      state.filters.whyEmpty
   );
 }
 
@@ -448,6 +498,7 @@ function renderContentHead() {
   let title = '레퍼런스 지갑';
   if (state.filters.search) title = `“${state.filters.search}” 검색 결과`;
   else if (state.filters.favorite) title = '즐겨찾기';
+  else if (state.filters.whyEmpty) title = '이유 미작성 레퍼런스';
   else if (state.filters.source !== 'all') title = `${sourceLabel(state.filters.source)} 레퍼런스`;
   else if (state.filters.axis !== 'all') title = `${axisLabel(state.filters.axis)} 레퍼런스`;
   if (titleEl) titleEl.textContent = title;
@@ -528,20 +579,34 @@ function renderWallet() {
     const keywordsLine = ref.title ? ref.keywords || '' : '';
     const whyLine = ref.why || '왜 골랐는지 한 줄을 적어보세요';
     const hasThumb = Boolean(ref.thumbnail);
+    const pending = Boolean(ref.meta && ref.meta.fetchStatus === 'pending' && !hasThumb);
     const captureCount = (ref.captures || []).length;
     const hasVideo = (ref.captures || []).some((c) => c.type === 'video');
     const prompt = (ref.prompt_directive || '').trim();
-    const tags = (ref.tags || []).map((t) => `#${t}`).join(' ');
-    const placeholderText = ref.source === 'local' ? '이미지를 붙여넣어 보세요' : '미리보기 이미지가 없어요';
+    const tagsHtml = (ref.tags || []).length
+      ? ref.tags
+          .map(
+            (t) =>
+              `<button type="button" class="card-tag" data-action="tag-search" data-tag="${escapeHtml(t)}" title="‘#${escapeHtml(t)}’ 태그로 검색">#${escapeHtml(t)}</button>`
+          )
+          .join(' ')
+      : '<span class="card-tags-empty">태그 없음</span>';
+    const placeholderText = pending
+      ? '미리보기 준비 중…'
+      : ref.source === 'local'
+      ? '이미지를 붙여넣어 보세요'
+      : '미리보기 이미지가 없어요';
+    const thumbSrc = previewSrcFor(ref, ref.thumbnail);
     return `
-      <article class="ref-card" data-id="${ref.id}" tabindex="0" role="button" aria-label="${escapeHtml(displayTitle)} 상세 보기" style="--i:${Math.min(i, 12)}">
+      <article class="ref-card ${pending ? 'is-pending' : ''}" data-id="${ref.id}" tabindex="0" role="button" aria-label="${escapeHtml(displayTitle)} 상세 보기" style="--i:${Math.min(i, 12)}">
         <div class="card-media">
           <div class="card-placeholder">${icon(hasVideo ? 'video' : 'image')}<span>${escapeHtml(placeholderText)}</span></div>
-          ${hasThumb ? `<img class="card-img" src="${escapeHtml(ref.thumbnail)}" alt="" loading="lazy">` : ''}
+          ${hasThumb ? `<img class="card-img" src="${escapeHtml(thumbSrc)}" alt="" loading="lazy">` : ''}
           <div class="card-shade"></div>
           <span class="badge source-badge"><span class="src-dot src-${ref.source}"></span>${escapeHtml(sourceLabel(ref.source))}</span>
           <button type="button" class="fav-btn ${ref.favorite ? 'active' : ''}" data-action="favorite" data-id="${ref.id}" title="${ref.favorite ? '즐겨찾기 해제' : '즐겨찾기 추가'}" aria-label="즐겨찾기" aria-pressed="${ref.favorite ? 'true' : 'false'}">${icon(ref.favorite ? 'star-fill' : 'star')}</button>
           <span class="no-tag">No. ${pad2(ref.no ?? ref.id)}</span>
+          ${pending ? `<span class="media-count pending-badge"><span class="spinner dark"></span>준비 중</span>` : ''}
           ${captureCount ? `<span class="media-count">${icon(hasVideo ? 'video' : 'image')}${captureCount}</span>` : ''}
         </div>
         <div class="card-body">
@@ -556,7 +621,7 @@ function renderWallet() {
           </div>
         </div>
         <div class="card-foot">
-          <span class="card-tags">${escapeHtml(tags || '태그 없음')}</span>
+          <span class="card-tags">${tagsHtml}</span>
           <span class="card-date">${escapeHtml(formatCardDate(ref.created_at))}</span>
         </div>
       </article>`;
@@ -573,7 +638,7 @@ function capturesCellHtml(ref) {
   }
   const preview = caps.slice(0, 2).map((c) => {
     if (c.type === 'video') return `<span class="capture-mini">${icon('video')}</span>`;
-    return `<span class="capture-mini"><img src="${escapeHtml(c.url)}" alt="" loading="lazy"></span>`;
+    return `<span class="capture-mini"><img src="${escapeHtml(c.previewUrl || c.url)}" alt="" loading="lazy"></span>`;
   });
   return `${preview.join('')}${caps.length > 2 ? `<span class="cap-count">+${caps.length - 2}</span>` : ''}<span class="cap-count">${caps.length}컷</span>`;
 }
@@ -601,7 +666,7 @@ function renderSheet() {
         </td>
         <td>
           <button type="button" class="thumb-cell ${ref.thumbnail ? '' : 'empty'}" data-action="open" data-id="${ref.id}" title="상세 열기">
-            ${ref.thumbnail ? `<img src="${escapeHtml(ref.thumbnail)}" alt="" loading="lazy">` : '이미지 없음'}
+            ${ref.thumbnail ? `<img src="${escapeHtml(previewSrcFor(ref, ref.thumbnail))}" alt="" loading="lazy">` : '이미지 없음'}
           </button>
         </td>
         <td>
@@ -864,6 +929,8 @@ async function collectFromUrl() {
   const input = $('#urlInput');
   const btn = $('#collectBtn');
   const btnText = $('#collectBtnText');
+  const openToggle = $('#openAfterSave');
+  const openAfter = Boolean(openToggle && openToggle.checked);
   const raw = input.value.trim();
   if (!raw) {
     input.focus();
@@ -873,26 +940,38 @@ async function collectFromUrl() {
   if (state.collecting) return;
   state.collecting = true;
   btn.disabled = true;
-  btnText.textContent = '수집 중…';
+  btnText.textContent = openAfter ? '수집 중…' : '저장 중…';
   btn.querySelector('.icon')?.classList.add('spin-anim');
   try {
-    const res = await api('/api/references', { method: 'POST', body: { url: raw } });
+    // 기본은 "저장하고 계속": 저장 즉시 응답받고 미리보기는 백그라운드에서 준비한다.
+    const res = await api('/api/references', { method: 'POST', body: { url: raw, background: !openAfter } });
     input.value = '';
     updateUrlBadge('');
-    await loadReferences({ silent: true });
     const ref = res.reference;
     if (res.duplicate) {
-      toast((res.notice && res.notice.message) || '이미 수집한 레퍼런스예요.', 'info');
-    } else if (res.notice && res.notice.type === 'warning') {
-      toast(res.notice.message, 'warning', 4200);
-    } else if (res.notice && res.notice.type === 'info') {
-      toast(res.notice.message, 'info', 3600);
-    } else if (ref.source === 'youtube') {
-      toast('YouTube 레퍼런스를 수집했어요. 플레이어와 썸네일을 준비했어요.', 'success');
-    } else {
-      toast('레퍼런스를 수집했어요.', 'success');
+      toast((res.notice && res.notice.message) || '이미 수집한 레퍼런스예요.', 'info', 3200);
+      await loadReferences({ silent: true });
+      if (openAfter) await openDetail(ref.id);
+      else input.focus();
+      return;
     }
-    await openDetail(ref.id);
+    if (res.notice && res.notice.type === 'warning') {
+      toast(res.notice.message, 'warning', 4200);
+    } else if (openAfter) {
+      if (res.notice && res.notice.type === 'info') toast(res.notice.message, 'info', 3600);
+      else if (ref.source === 'youtube') toast('YouTube 레퍼런스를 수집했어요. 플레이어와 썸네일을 준비했어요.', 'success');
+      else toast('레퍼런스를 수집했어요.', 'success');
+    } else {
+      toast('저장했어요. 미리보기를 준비 중이에요.', 'success', 2200);
+    }
+    await loadReferences({ silent: true });
+    if (openAfter) {
+      await openDetail(ref.id);
+    } else {
+      // 저장하고 계속: 입력 포커스를 유지해 다음 링크를 바로 붙여넣을 수 있게 한다.
+      input.focus();
+      if (res.pending) schedulePendingRefresh();
+    }
   } catch (err) {
     toast(err.message, 'error');
   } finally {
@@ -903,19 +982,21 @@ async function collectFromUrl() {
   }
 }
 
-async function optimizeImageFile(file) {
-  if (!file || !file.type || !file.type.startsWith('image/')) return file;
-  if (file.type === 'image/gif') return file;
+/**
+ * 목록·카드용 빠른 미리보기(JPEG)만 별도로 만든다.
+ * 원본 파일은 절대 변형/축소하지 않고 그대로 업로드해 투명도·해상도·해시를 보존한다.
+ */
+async function makeImagePreview(file) {
+  if (!file || !file.type || !file.type.startsWith('image/')) return null;
+  if (file.type === 'image/gif') return null;
   try {
     const bitmap = await createImageBitmap(file);
-    const maxDim = 2000;
-    const needsResize = Math.max(bitmap.width, bitmap.height) > maxDim;
-    const needsCompress = file.size > 1.8 * 1024 * 1024;
-    if (!needsResize && !needsCompress) {
-      bitmap.close();
-      return file;
-    }
+    const maxDim = 1280;
     const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
+    if (scale === 1 && file.size <= 450 * 1024) {
+      bitmap.close();
+      return null;
+    }
     const w = Math.max(1, Math.round(bitmap.width * scale));
     const h = Math.max(1, Math.round(bitmap.height * scale));
     const canvas = document.createElement('canvas');
@@ -926,31 +1007,40 @@ async function optimizeImageFile(file) {
     ctx.fillRect(0, 0, w, h);
     ctx.drawImage(bitmap, 0, 0, w, h);
     bitmap.close();
-    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.88));
-    if (!blob) return file;
-    const base = (file.name || 'image').replace(/\.[^.]+$/, '');
-    return new File([blob], `${base}.jpg`, { type: 'image/jpeg' });
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.82));
+    return blob || null;
   } catch {
-    return file;
+    return null;
   }
 }
 
-async function prepareFilesForUpload(files, { renamePaste = false } = {}) {
+async function prepareFilesForUpload(files, { renamePaste = false, skipPreview = false } = {}) {
   const out = [];
   let index = 0;
   for (const raw of Array.from(files || [])) {
     const kind = fileKind(raw);
     if (!kind) continue;
-    let file = raw;
-    if (kind === 'image') file = await optimizeImageFile(file);
     let name = raw.name || (kind === 'image' ? 'image.png' : 'video.mp4');
     if (renamePaste) {
-      const ext = extOf(file.name) || extOf(name) || (kind === 'image' ? '.png' : '.mp4');
+      const ext = extOf(raw.name) || (kind === 'image' ? '.png' : '.mp4');
       name = `capture_${timestampForFile()}_${++index}${ext}`;
     }
-    out.push({ file, name, kind });
+    let preview = null;
+    if (kind === 'image' && !skipPreview) preview = await makeImagePreview(raw);
+    out.push({ file: raw, name, kind, preview });
   }
   return out;
+}
+
+function appendPreparedFiles(form, prepared, captureMeta) {
+  prepared.forEach((item, i) => {
+    form.append('files', item.file, item.name);
+    if (item.preview) {
+      const base = (item.name || 'image').replace(/\.[^.]+$/, '');
+      form.append(`preview_${i}`, item.preview, `${base}.preview.jpg`);
+    }
+  });
+  if (captureMeta) form.append('captureMeta', JSON.stringify(captureMeta));
 }
 
 async function createLocalFromFiles(files, { source = 'files' } = {}) {
@@ -976,7 +1066,7 @@ async function createLocalFromFiles(files, { source = 'files' } = {}) {
     const createdRes = await api('/api/references', { method: 'POST', body: { url: '', source: 'local' } });
     created = createdRes.reference;
     const form = new FormData();
-    for (const item of prepared) form.append('files', item.file, item.name);
+    appendPreparedFiles(form, prepared);
     const up = await api(`/api/references/${created.id}/media`, { method: 'POST', formData: form });
     applyUpdatedRef(up.reference);
     await loadReferences({ silent: true });
@@ -1033,7 +1123,10 @@ function pickDefaultPreview(ref) {
 
 async function openDetail(id) {
   try {
-    const res = await api(`/api/references/${id}`);
+    const [res, revRes] = await Promise.all([
+      api(`/api/references/${id}`),
+      api(`/api/references/${id}/revisions`).catch(() => ({ revisions: [] })),
+    ]);
     const ref = res.reference;
     applyUpdatedRef(ref);
     state.detail = {
@@ -1049,6 +1142,11 @@ async function openDetail(id) {
       refetching: false,
       uploading: false,
       videoError: '',
+      suggestions: null,
+      suggestionsSource: 'ai',
+      suggestionsModel: '',
+      revisions: revRes.revisions || [],
+      applyingSuggestion: false,
     };
     renderDrawer();
   } catch (err) {
@@ -1167,13 +1265,27 @@ function renderStageBarHtml(d) {
   if (p.type === 'image') {
     const isThumb = p.url === ref.thumbnail;
     const capture = (ref.captures || []).find((c) => c.id === p.captureId);
+    const hasJumpMeta = Boolean(capture && capture.sourceVideoId && typeof capture.timeMs === 'number');
+    const sourceVideo = hasJumpMeta
+      ? (ref.captures || []).find((c) => c.id === capture.sourceVideoId && c.type === 'video')
+      : null;
+    let jumpHtml = '';
+    if (hasJumpMeta) {
+      if (sourceVideo) {
+        jumpHtml = `<button type="button" class="btn btn-soft btn-sm" data-daction="jump-source" title="이 스틸이 캡처된 원본 영상의 ${formatTimeMs(capture.timeMs)} 지점으로 이동">${icon('play')} 원본 장면 보기 (${formatTimeMs(capture.timeMs)})</button>`;
+      } else {
+        jumpHtml = `<button type="button" class="btn btn-soft btn-sm" disabled title="원본 영상이 삭제되어 이동할 수 없어요. 스틸은 그대로 보관됩니다.">${icon('play')} 원본 장면 보기 (원본 없음)</button>`;
+      }
+    }
     return `<div class="stage-bar">
       ${!isThumb ? `<button type="button" class="btn btn-soft btn-sm" data-daction="set-thumbnail">${icon('star')} 대표로 설정</button>` : `<span class="axis-badge">${icon('star')} 대표 이미지</span>`}
       <button type="button" class="btn btn-outline btn-sm" data-daction="copy-image">${icon('copy')} 이미지 복사</button>
+      ${jumpHtml}
       ${capture ? `<button type="button" class="btn btn-danger btn-sm" data-daction="delete-capture">${icon('trash')} 캡처 삭제</button>` : ''}
       <span class="stage-spacer"></span>
       <span class="stage-hint">${escapeHtml(p.name || '')}</span>
-    </div>`;
+    </div>
+    ${capture ? `<div class="capture-memo-row"><label for="captureMemoInput">이 컷 메모</label><input class="input capture-memo-input" id="captureMemoInput" data-capture-memo="${escapeHtml(capture.id)}" value="${escapeHtml(capture.memo || '')}" placeholder="이 장면에 대한 짧은 메모 (선택)" maxlength="300"></div>` : ''}`;
   }
   return '';
 }
@@ -1246,9 +1358,11 @@ function renderStrip() {
   }
   if (ref.thumbnail) {
     const thumbCap = (ref.captures || []).find((c) => c.url === ref.thumbnail && c.type === 'image');
+    const thumbSrc = previewSrcFor(ref, ref.thumbnail);
     tiles.push(`<button type="button" class="strip-tile ${activeKey === 'thumb' ? 'active' : ''}" data-daction="preview" data-key="thumb" data-ptype="image" data-url="${escapeHtml(ref.thumbnail)}" data-capture-id="${thumbCap ? escapeHtml(thumbCap.id) : ''}" data-name="대표 썸네일" title="대표 썸네일">
-      <img src="${escapeHtml(ref.thumbnail)}" alt="" loading="lazy">
+      <img src="${escapeHtml(thumbSrc)}" alt="" loading="lazy">
       <span class="tile-badge">대표</span>
+      ${thumbCap && typeof thumbCap.timeMs === 'number' ? `<span class="tile-time">${formatTimeMs(thumbCap.timeMs)}</span>` : ''}
     </button>`);
   }
   for (const c of ref.captures || []) {
@@ -1264,7 +1378,9 @@ function renderStrip() {
       </button>`);
     } else {
       tiles.push(`<button type="button" class="strip-tile ${active}" data-daction="preview" data-key="${escapeHtml(key)}" data-ptype="image" data-url="${escapeHtml(c.url)}" data-capture-id="${escapeHtml(c.id)}" data-name="${name}" title="${name}">
-        <img src="${escapeHtml(c.url)}" alt="" loading="lazy">
+        <img src="${escapeHtml(c.previewUrl || c.url)}" alt="" loading="lazy">
+        ${typeof c.timeMs === 'number' ? `<span class="tile-time">${formatTimeMs(c.timeMs)}</span>` : ''}
+        ${c.memo ? `<span class="tile-memo-dot" title="${escapeHtml(c.memo)}">${icon('pencil')}</span>` : ''}
       </button>`);
     }
   }
@@ -1336,6 +1452,94 @@ function renderFieldsHtml(d) {
     </div>`;
 }
 
+function analysisValueText(field, value) {
+  if (field === 'axes') {
+    const keys = Array.isArray(value) ? value : [];
+    return keys.length ? keys.map((k) => axisLabel(k)).join(', ') : '—';
+  }
+  const text = stripMarkdown(String(value || '')).replace(/\s+/g, ' ').trim();
+  if (!text) return '—';
+  return text.length > 180 ? text.slice(0, 180) + '…' : text;
+}
+
+function suggestionsHtml(d) {
+  const s = d.suggestions || {};
+  const fields = Object.keys(s).filter((f) => ANALYSIS_FIELD_LABELS[f]);
+  if (!fields.length) return '';
+  const isManual = d.suggestionsSource === 'manual';
+  const rows = fields
+    .map((f) => {
+      const cur = f === 'axes' ? axisBadgesHtml(d.ref.axes) : escapeHtml(analysisValueText(f, d.ref[f]));
+      const ai = f === 'axes' ? axisBadgesHtml(s[f]) : escapeHtml(analysisValueText(f, s[f]));
+      return `<div class="suggestion-row" data-suggestion-field="${f}">
+        <div class="suggestion-label">${escapeHtml(ANALYSIS_FIELD_LABELS[f])}</div>
+        <div class="suggestion-compare">
+          <div class="suggestion-cur"><span>기존 내용</span><p>${cur}</p></div>
+          <div class="suggestion-ai"><span>${isManual ? '정리 제안' : 'AI 제안'}</span><p>${ai}</p></div>
+        </div>
+        <button type="button" class="btn btn-soft btn-sm" data-daction="apply-suggestion" data-field="${f}" ${d.applyingSuggestion ? 'disabled' : ''}>${icon('check')} 이 항목 적용</button>
+      </div>`;
+    })
+    .join('');
+  return `<div class="suggestions-panel">
+    <div class="suggestions-head">
+      <div><b>${icon('shield')} ${isManual ? '정리 제안' : 'AI 제안'} ${fields.length}개</b><p>이미 내용이 있는 항목은 보호를 위해 자동으로 덮어쓰지 않았어요. 필요한 항목만 골라 적용하세요. 적용 전 버전은 자동으로 저장돼요.</p></div>
+      <button type="button" class="btn btn-primary btn-sm" data-daction="apply-all-suggestions" ${d.applyingSuggestion ? 'disabled' : ''}>${icon('check')} 모두 적용</button>
+    </div>
+    <div class="suggestions-list">${rows}</div>
+  </div>`;
+}
+
+function lastAnalysisHtml(d) {
+  const info = d.ref && d.ref.meta && d.ref.meta.lastAnalysis;
+  if (!info) return '';
+  const sent = Array.isArray(info.sent) ? info.sent : [];
+  const skipped = Array.isArray(info.skipped) ? info.skipped : [];
+  const reasonLabel = (r) =>
+    ({
+      LIMIT_COUNT: '최대 6장 초과',
+      LIMIT_TOTAL_BYTES: '전체 용량 한도 초과',
+      TOO_LARGE: '파일 용량 초과(4.5MB)',
+      MISSING_FILE: '파일 없음',
+      UNSUPPORTED_TYPE: '지원하지 않는 형식',
+      INVALID_SIZE: '손상된 이미지',
+      FETCH_FAILED: '불러오기 실패',
+      HTTP_ERROR: '다운로드 실패',
+    }[r] || r || '제외');
+  const sentList = sent.length
+    ? `<ul class="ai-used-list">${sent
+        .map(
+          (i) =>
+            `<li><span>${escapeHtml(i.label || '이미지')}</span><small>${formatBytes(i.bytes || 0)}${i.usedPreview ? ' · 빠른 미리보기 사용' : ' · 원본 사용'}</small></li>`
+        )
+        .join('')}</ul>`
+    : '<p class="ai-used-none">이미지 없이 메타데이터(제목·URL·메모)만으로 분석했어요.</p>';
+  const skippedList = skipped.length
+    ? `<div class="ai-used-skipped"><b>전달하지 않은 이미지 ${skipped.length}장</b><ul class="ai-used-list">${skipped
+        .map((i) => `<li><span>${escapeHtml(i.label || '이미지')}</span><small>${escapeHtml(reasonLabel(i.reason))}</small></li>`)
+        .join('')}</ul></div>`
+    : '';
+  return `<details class="ai-used-box">
+    <summary>${icon('image')} AI에 전달한 이미지 ${sent.length}장${skipped.length ? ` · 제외 ${skipped.length}장` : ''}${info.at ? ` · ${escapeHtml(formatFullDate(info.at))}` : ''}</summary>
+    <div class="ai-used-body">${sentList}${skippedList}</div>
+  </details>`;
+}
+
+function revisionsHtml(d) {
+  const revs = d.revisions || [];
+  if (!revs.length) return '';
+  const items = revs
+    .map(
+      (r) =>
+        `<li class="revision-item"><div class="revision-meta"><b>${escapeHtml(r.label || '이전 버전')}</b><small>${escapeHtml(formatFullDate(r.createdAt))}${r.model ? ' · ' + escapeHtml(r.model) : ''}</small></div><button type="button" class="btn btn-outline btn-sm" data-daction="restore-revision" data-rev-id="${r.id}">${icon('refresh')} 이 버전으로 되돌리기</button></li>`
+    )
+    .join('');
+  return `<details class="revisions-box">
+    <summary>${icon('refresh')} 이전 분석 버전 ${revs.length}개 · 되돌리기</summary>
+    <ul class="revisions-list">${items}</ul>
+  </details>`;
+}
+
 function renderAnalysisHtml(d) {
   const mode = (state.settings && state.settings.mode) || 'auto';
   const settings = state.settings || { provider: 'openai', providers: {} };
@@ -1344,6 +1548,7 @@ function renderAnalysisHtml(d) {
   const errHtml = d.analysisError
     ? `<div class="analysis-error">${icon('alert')}<span>${escapeHtml(d.analysisError)}</span></div>`
     : '';
+  const extras = `${suggestionsHtml(d)}${lastAnalysisHtml(d)}${revisionsHtml(d)}`;
   const head = `
     <div class="panel-head">
       <h3 class="panel-title">${icon('sparkles')} AI 6축 분석</h3>
@@ -1363,10 +1568,10 @@ function renderAnalysisHtml(d) {
               <button type="button" class="btn btn-ghost btn-sm" data-daction="copy-full-prompt">${icon('clipboard')} 6축 프롬프트 복사</button>
             </div>
           </div>
-        </div>${errHtml}`;
+        </div>${extras}${errHtml}`;
     }
     return `${head}
-      <p class="ai-meta"><b>${escapeHtml(active.label)}</b> · ${escapeHtml(active.model)} 연결됨 (${active.authType === 'oauth' ? 'OAuth 로그인' : 'API 키'}) · 썸네일과 캡처를 읽어 6축 리포트와 필드를 자동으로 채워요.</p>
+      <p class="ai-meta"><b>${escapeHtml(active.label)}</b> · ${escapeHtml(active.model)} 연결됨 (${active.authType === 'oauth' ? 'OAuth 로그인' : 'API 키'}) · 썸네일과 캡처를 읽어 6축 리포트와 필드를 채워요.</p>
       <div class="ai-actions">
         <button type="button" class="btn-ai" data-daction="run-ai" ${d.analyzing ? 'disabled' : ''}>
           ${d.analyzing ? `<span class="spinner"></span><span>6축 분석 중…</span>` : `${icon('sparkles')}<span>AI 6축 분석 실행</span>`}
@@ -1374,8 +1579,8 @@ function renderAnalysisHtml(d) {
         <button type="button" class="btn btn-outline btn-sm" data-daction="copy-full-prompt" ${d.analyzing ? 'disabled' : ''}>${icon('clipboard')} 6축 프롬프트 복사</button>
         <button type="button" class="btn btn-ghost btn-sm" data-daction="open-settings">${icon('settings')} 모델 변경</button>
       </div>
-      ${d.analyzing ? '<p class="manual-hint">이미지와 캡처를 읽고 6축 리포트를 작성하는 중이에요. 보통 10~40초 정도 걸려요.</p>' : '<p class="manual-hint">분석이 끝나면 축·키워드·한 줄 이유·프롬프트 지시어·리포트가 자동 저장돼요. (최대 6장 이미지 전송)</p>'}
-      ${errHtml}`;
+      ${d.analyzing ? '<p class="manual-hint">이미지와 캡처를 읽고 6축 리포트를 작성하는 중이에요. 분석 중에 입력한 내용은 완료돼도 유지돼요. (보통 10~40초)</p>' : '<p class="manual-hint">비어 있는 항목만 자동으로 채우고, 이미 내용이 있는 항목은 <b>AI 제안</b>으로 남겨 직접 고를 수 있게 해요. (최대 6장 이미지 전송)</p>'}
+      ${extras}${errHtml}`;
   }
 
   const previewIsYt = d.preview.type === 'youtube';
@@ -1397,14 +1602,14 @@ function renderAnalysisHtml(d) {
         <div class="manual-step-head"><span class="step-num">2</span> 외부 AI 결과 붙여넣고 자동 정리</div>
         <textarea class="textarea manual-result" id="manualResult" data-dfield="manualText" placeholder="Claude·ChatGPT가 작성한 6축 분석 보고서를 통째로 붙여넣으세요.">${escapeHtml(d.manualText || '')}</textarea>
         <div class="manual-actions">
-          <span class="manual-hint" style="margin:0">축 · 핵심 키워드 · 왜 골랐나 · 프롬프트 지시어 · 리포트로 자동 분배</span>
+          <span class="manual-hint" style="margin:0">비어 있는 항목에 자동 반영 · 기존 내용은 제안으로 남김</span>
           <button type="button" class="btn btn-primary btn-sm" data-daction="auto-organize" ${d.parsing ? 'disabled' : ''}>
             ${d.parsing ? `<span class="spinner"></span> 정리 중…` : `${icon('wand')} 자동 정리`}
           </button>
         </div>
       </div>
     </div>
-    ${errHtml}`;
+    ${extras}${errHtml}`;
 }
 
 function renderReportHtml(d) {
@@ -1774,32 +1979,105 @@ async function copyCurrentImage() {
   }
 }
 
+function readAnalysisInputs(d) {
+  const ref = d.ref || {};
+  return {
+    keywords: $('#dKeywords') ? $('#dKeywords').value.trim() : ref.keywords || '',
+    why: $('#dWhy') ? $('#dWhy').value.trim() : ref.why || '',
+    prompt_directive: $('#dPrompt') ? $('#dPrompt').value.trim() : ref.prompt_directive || '',
+    report: $('#reportEditor')
+      ? $('#reportEditor').value.trim()
+      : d.reportDraft !== undefined
+      ? String(d.reportDraft || '').trim()
+      : String(ref.report || '').trim(),
+  };
+}
+
+async function refreshRevisions(d) {
+  if (!d) return;
+  try {
+    const revRes = await api(`/api/references/${d.id}/revisions`);
+    if (state.detail === d) d.revisions = revRes.revisions || [];
+  } catch {
+    // ignore revisions refresh failure
+  }
+}
+
+function filterSuggestionsForRef(d, suggestions) {
+  const out = {};
+  for (const [field, value] of Object.entries(suggestions || {})) {
+    if (!ANALYSIS_FIELD_LABELS[field]) continue;
+    const current = d.ref[field];
+    const same =
+      field === 'axes'
+        ? JSON.stringify(current || []) === JSON.stringify(value || [])
+        : String(current || '').trim() === String(value || '').trim();
+    if (!same) out[field] = value;
+  }
+  return out;
+}
+
+function describeAppliedSummary(applied, suggestions) {
+  const appliedCount = Object.keys(applied || {}).length;
+  const suggestionCount = Object.keys(suggestions || {}).length;
+  if (appliedCount && suggestionCount) {
+    return `비어 있던 ${appliedCount}개 항목을 채웠어요. 기존 내용 ${suggestionCount}개는 덮어쓰지 않고 제안으로 남겼어요.`;
+  }
+  if (appliedCount) return `AI 분석 결과를 ${appliedCount}개 항목에 자동 저장했어요.`;
+  if (suggestionCount) return `기존 내용을 보호하기 위해 덮어쓰지 않았어요. ${suggestionCount}개 제안을 확인해 주세요.`;
+  return 'AI 분석 결과가 현재 내용과 같아 변경된 항목이 없어요.';
+}
+
 async function runAiAnalysis() {
   const d = state.detail;
   if (!d || d.analyzing) return;
   d.analyzing = true;
   d.analysisError = '';
+  d.suggestions = null;
+  await detailSaveChain;
+  const baseline = readAnalysisInputs(d);
   renderAnalysisPanelOnly();
   try {
-    await detailSaveChain;
     const res = await api(`/api/references/${d.id}/analyze`, { method: 'POST' });
     d.analyzing = false;
     if (state.detail !== d) {
       applyUpdatedRef(res.reference, { reportUpdated: true });
       scheduleQuietRefresh();
-      toast('AI 6축 분석이 완료되어 자동 저장됐어요.', 'success');
+      toast(describeAppliedSummary(res.applied, res.suggestions), 'success', 3600);
       return;
     }
-    applyUpdatedRef(res.reference, { reportUpdated: true });
-    d.reportTab = 'preview';
-    d.reportDraft = res.reference.report || '';
-    renderDetailPanels();
-    scheduleQuietRefresh();
-    toast('AI 6축 분석이 완료되어 필드와 리포트에 자동 저장됐어요.', 'success');
+    // 분석이 진행되는 동안 사용자가 입력한 값은 AI 결과보다 우선한다.
+    const nowInputs = readAnalysisInputs(d);
+    const during = {};
+    for (const field of ['keywords', 'why', 'prompt_directive', 'report']) {
+      if (nowInputs[field] !== baseline[field]) during[field] = nowInputs[field];
+    }
+    applyUpdatedRef(res.reference, { reportUpdated: !('report' in during) });
+    const aiValues = { ...(res.applied || {}), ...(res.suggestions || {}) };
+    const mergedSuggestions = { ...(res.suggestions || {}) };
+    for (const field of Object.keys(during)) {
+      if (aiValues[field] !== undefined) mergedSuggestions[field] = aiValues[field];
+    }
+    if (Object.keys(during).length) {
+      const updated = await queueDetailSave(d.id, during, { silent: true });
+      if (updated) applyUpdatedRef(updated, { reportUpdated: 'report' in during });
+    }
+    if (state.detail === d) {
+      d.reportTab = 'preview';
+      d.reportDraft = d.ref.report || '';
+      const finalSuggestions = filterSuggestionsForRef(d, mergedSuggestions);
+      d.suggestions = Object.keys(finalSuggestions).length ? finalSuggestions : null;
+      d.suggestionsSource = 'ai';
+      d.suggestionsModel = res.reference.analysis_model || d.ref.analysis_model || '';
+      await refreshRevisions(d);
+      renderDetailPanels();
+      scheduleQuietRefresh();
+      toast(describeAppliedSummary(res.applied, finalSuggestions), Object.keys(finalSuggestions).length && !Object.keys(res.applied || {}).length ? 'info' : 'success', 3800);
+    }
   } catch (err) {
     d.analyzing = false;
     d.analysisError = err.message;
-    if (err.code === 'NO_API_KEY' || err.code === 'MANUAL_MODE') {
+    if (err.code === 'NO_API_KEY' || err.code === 'NO_OAUTH' || err.code === 'MANUAL_MODE') {
       try {
         state.settings = await api('/api/settings');
         updateModePill();
@@ -1870,35 +2148,119 @@ async function autoOrganize() {
       why: parsed.why || '',
       prompt_directive: parsed.prompt_directive || '',
       report: parsed.report || text,
-      analysis_mode: 'manual',
-      analysis_model: '직접 정리 (수동 모드)',
-      analyzed_at: new Date().toISOString(),
     };
-    const updated = await queueDetailSave(d.id, fields, { silent: true });
+    const res = await api(`/api/references/${d.id}/apply-analysis`, {
+      method: 'POST',
+      body: {
+        fields,
+        source: 'manual',
+        mode: 'empty',
+        model: '직접 정리 (수동 모드)',
+        label: '수동 정리 적용 전',
+      },
+    });
     d.parsing = false;
-    if (!updated) {
-      renderAnalysisPanelOnly();
+    if (state.detail !== d) {
+      applyUpdatedRef(res.reference, { reportUpdated: true });
+      scheduleQuietRefresh();
       return;
     }
-    if (state.detail === d) {
-      d.reportDraft = updated.report || '';
-      d.reportTab = 'preview';
-      d.manualText = '';
-      d.analysisError = '';
-      renderDetailPanels();
-    }
-    const filled = [];
-    if ((updated.axes || []).length) filled.push('대표 축');
-    if (updated.keywords) filled.push('핵심 키워드');
-    if (updated.why) filled.push('왜 골랐나');
-    if (updated.prompt_directive) filled.push('프롬프트 지시어');
-    filled.push('리포트');
-    toast(`${filled.join(' · ')}를 자동으로 정리했어요.`, 'success');
+    applyUpdatedRef(res.reference, { reportUpdated: !(res.suggestions && res.suggestions.report) });
+    d.reportTab = 'preview';
+    d.reportDraft = res.reference.report || '';
+    d.manualText = '';
+    d.analysisError = '';
+    const finalSuggestions = filterSuggestionsForRef(d, res.suggestions || {});
+    d.suggestions = Object.keys(finalSuggestions).length ? finalSuggestions : null;
+    d.suggestionsSource = 'manual';
+    d.suggestionsModel = '직접 정리 (수동 모드)';
+    await refreshRevisions(d);
+    renderDetailPanels();
     scheduleQuietRefresh();
+    const appliedCount = Object.keys(res.applied || {}).length;
+    const suggestionCount = Object.keys(finalSuggestions).length;
+    if (appliedCount && suggestionCount) {
+      toast(`비어 있던 ${appliedCount}개 항목을 정리했어요. 기존 내용 ${suggestionCount}개는 제안으로 남겼어요.`, 'success', 3600);
+    } else if (appliedCount) {
+      toast('붙여넣은 분석 결과를 비어 있던 항목에 자동으로 정리했어요.', 'success');
+    } else if (suggestionCount) {
+      toast(`기존 내용을 보호하기 위해 덮어쓰지 않았어요. ${suggestionCount}개 제안을 확인해 주세요.`, 'info', 3800);
+    } else {
+      toast('붙여넣은 내용이 현재 내용과 같아 변경된 항목이 없어요.', 'info');
+    }
   } catch (err) {
     d.parsing = false;
     d.analysisError = err.message;
     if (state.detail === d) renderAnalysisPanelOnly();
+    toast(err.message, 'error');
+  }
+}
+
+async function applySuggestions(fields) {
+  const d = state.detail;
+  if (!d || !d.suggestions || d.applyingSuggestion) return;
+  const chosen = {};
+  for (const f of fields) {
+    if (d.suggestions[f] !== undefined) chosen[f] = d.suggestions[f];
+  }
+  if (!Object.keys(chosen).length) return;
+  d.applyingSuggestion = true;
+  renderAnalysisPanelOnly();
+  try {
+    const res = await api(`/api/references/${d.id}/apply-analysis`, {
+      method: 'POST',
+      body: {
+        fields: chosen,
+        source: d.suggestionsSource || 'ai',
+        mode: 'overwrite',
+        model: d.suggestionsModel || d.ref.analysis_model || '',
+        label: '제안 적용 전',
+      },
+    });
+    d.applyingSuggestion = false;
+    if (state.detail !== d) {
+      applyUpdatedRef(res.reference, { reportUpdated: 'report' in chosen });
+      scheduleQuietRefresh();
+      return;
+    }
+    applyUpdatedRef(res.reference, { reportUpdated: 'report' in chosen });
+    d.reportTab = 'preview';
+    d.reportDraft = res.reference.report || '';
+    const remaining = { ...(d.suggestions || {}) };
+    for (const f of Object.keys(chosen)) delete remaining[f];
+    d.suggestions = Object.keys(remaining).length ? remaining : null;
+    await refreshRevisions(d);
+    renderDetailPanels();
+    scheduleQuietRefresh();
+    toast('제안을 반영했어요. 이전 버전은 “이전 분석 버전”에서 되돌릴 수 있어요.', 'success', 2800);
+  } catch (err) {
+    d.applyingSuggestion = false;
+    if (state.detail === d) renderAnalysisPanelOnly();
+    toast(err.message, 'error');
+  }
+}
+
+async function restoreRevision(revId) {
+  const d = state.detail;
+  if (!d || !revId) return;
+  try {
+    const res = await api(`/api/references/${d.id}/revisions/${encodeURIComponent(revId)}/restore`, {
+      method: 'POST',
+    });
+    if (state.detail !== d) {
+      applyUpdatedRef(res.reference, { reportUpdated: true });
+      scheduleQuietRefresh();
+      return;
+    }
+    applyUpdatedRef(res.reference, { reportUpdated: true });
+    d.reportTab = 'preview';
+    d.reportDraft = res.reference.report || '';
+    d.suggestions = null;
+    d.revisions = res.revisions || [];
+    renderDetailPanels();
+    scheduleQuietRefresh();
+    toast('이전 분석 버전으로 되돌렸어요. 되돌리기 직전 상태도 버전 목록에 남아 있어요.', 'success', 3200);
+  } catch (err) {
     toast(err.message, 'error');
   }
 }
@@ -1990,7 +2352,7 @@ function setStripUploading(busy) {
   add.style.opacity = busy ? '0.55' : '';
 }
 
-async function uploadFilesToCurrent(files, { source = 'files', keepStage = false } = {}) {
+async function uploadFilesToCurrent(files, { source = 'files', keepStage = false, captureMeta = null } = {}) {
   const d = state.detail;
   if (!d || d.uploading) return;
   const rawFiles = Array.from(files || []);
@@ -2008,10 +2370,13 @@ async function uploadFilesToCurrent(files, { source = 'files', keepStage = false
   setSaveState('saving');
   setStripUploading(true);
   try {
-    const prepared = await prepareFilesForUpload(valid, { renamePaste: source === 'paste' });
+    const prepared = await prepareFilesForUpload(valid, {
+      renamePaste: source === 'paste',
+      skipPreview: source === 'frame',
+    });
     if (!prepared.length) throw new Error('추가할 수 있는 파일이 없어요.');
     const form = new FormData();
-    for (const item of prepared) form.append('files', item.file, item.name);
+    appendPreparedFiles(form, prepared, captureMeta);
     const res = await api(`/api/references/${d.id}/media`, { method: 'POST', formData: form });
     d.uploading = false;
     d.videoError = '';
@@ -2042,14 +2407,14 @@ async function uploadFilesToCurrent(files, { source = 'files', keepStage = false
     }
     scheduleQuietRefresh();
     if (source === 'paste') {
-      toast(res.thumbnailSet ? '붙여넣은 이미지를 캡처로 저장하고 대표 썸네일로 설정했어요.' : '붙여넣은 이미지를 캡처로 저장했어요.', 'success');
+      toast(res.thumbnailSet ? '붙여넣은 이미지를 원본 그대로 저장하고 대표 썸네일로 설정했어요.' : '붙여넣은 이미지를 원본 그대로 캡처에 저장했어요.', 'success');
     } else if (source === 'frame') {
       toast(res.thumbnailSet ? '현재 프레임을 캡처하고 대표 썸네일로 설정했어요.' : '현재 프레임을 캡처 목록에 추가했어요.', 'success', 2000);
     } else {
       toast(
         res.thumbnailSet
-          ? `미디어 ${res.added.length}개를 추가하고 대표 썸네일을 새 이미지로 바꿨어요.`
-          : `미디어 ${res.added.length}개를 추가했어요.`,
+          ? `미디어 ${res.added.length}개를 원본 그대로 추가하고 대표 썸네일을 새 이미지로 바꿨어요.`
+          : `미디어 ${res.added.length}개를 원본 그대로 추가했어요.`,
         'success'
       );
     }
@@ -2084,13 +2449,20 @@ async function captureVideoFrame() {
     ctx.drawImage(video, 0, 0, w, h);
     const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.9));
     if (!blob) throw new Error('프레임을 이미지로 변환하지 못했어요.');
-    const tc = Number(video.currentTime || 0).toFixed(1).replace('.', '_');
+    const timeMs = Math.max(0, Math.round(Number(video.currentTime || 0) * 1000));
+    const tc = (timeMs / 1000).toFixed(1).replace('.', '_');
     const file = new File([blob], `frame_${tc}s.jpg`, { type: 'image/jpeg' });
+    // 이 스틸이 어떤 원본 영상의 몇 ms 지점에서 캡처됐는지 함께 저장한다.
+    const sourceId = d.preview && d.preview.type === 'video' ? d.preview.captureId : null;
+    const sourceVideo = sourceId
+      ? (d.ref.captures || []).find((c) => c.id === sourceId && c.type === 'video')
+      : null;
+    const captureMeta = sourceVideo ? { sourceVideoId: sourceVideo.id, timeMs } : null;
     if (btn) {
       btn.disabled = true;
       btn.innerHTML = '<span class="spinner dark"></span> 캡처 중…';
     }
-    await uploadFilesToCurrent([file], { source: 'frame', keepStage: true });
+    await uploadFilesToCurrent([file], { source: 'frame', keepStage: true, captureMeta });
     if (btn && btn.isConnected) {
       btn.disabled = false;
       btn.innerHTML = `${icon('camera')} 현재 프레임 캡처`;
@@ -2101,6 +2473,115 @@ async function captureVideoFrame() {
       btn.innerHTML = `${icon('camera')} 현재 프레임 캡처`;
     }
     toast(err.message || '프레임 캡처에 실패했어요.', 'error');
+  }
+}
+
+function seekStageVideo(targetSec) {
+  const video = $('#detailVideo');
+  if (!video) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    const doSeek = () => {
+      const onSeeked = () => {
+        video.removeEventListener('seeked', onSeeked);
+        finish(Math.abs((video.currentTime || 0) - targetSec) <= 0.5);
+      };
+      video.addEventListener('seeked', onSeeked, { once: true });
+      try {
+        video.currentTime = targetSec;
+      } catch {
+        video.removeEventListener('seeked', onSeeked);
+        finish(false);
+        return;
+      }
+      setTimeout(() => {
+        video.removeEventListener('seeked', onSeeked);
+        finish(Math.abs((video.currentTime || 0) - targetSec) <= 0.5);
+      }, 3000);
+    };
+    if (video.readyState >= 1) {
+      doSeek();
+    } else {
+      const onMeta = () => {
+        video.removeEventListener('loadedmetadata', onMeta);
+        doSeek();
+      };
+      video.addEventListener('loadedmetadata', onMeta, { once: true });
+      try {
+        video.load();
+      } catch {
+        // ignore
+      }
+      setTimeout(() => {
+        video.removeEventListener('loadedmetadata', onMeta);
+        finish(false);
+      }, 4000);
+    }
+  });
+}
+
+async function jumpToSource() {
+  const d = state.detail;
+  if (!d) return;
+  const cap = (d.ref.captures || []).find((c) => c.id === d.preview.captureId);
+  if (!cap || typeof cap.timeMs !== 'number' || !cap.sourceVideoId) return;
+  const source = (d.ref.captures || []).find((c) => c.id === cap.sourceVideoId && c.type === 'video');
+  if (!source) {
+    toast('원본 영상이 삭제되어 이 장면으로 이동할 수 없어요. 스틸 이미지는 그대로 보관돼 있어요.', 'info', 3400);
+    return;
+  }
+  d.videoError = '';
+  d.preview = {
+    key: `cap:${source.id}`,
+    type: 'video',
+    url: source.url,
+    captureId: source.id,
+    videoId: null,
+    name: source.name || '로컬 영상',
+  };
+  renderStageAndStrip();
+  const ok = await seekStageVideo(cap.timeMs / 1000);
+  if (state.detail !== d) return;
+  toast(
+    ok
+      ? `원본 영상 ${formatTimeMs(cap.timeMs)} 지점으로 이동했어요.`
+      : '원본 영상으로 이동했지만 해당 지점을 정확히 찾지 못했어요.',
+    ok ? 'success' : 'info',
+    2400
+  );
+}
+
+async function updateCaptureMemo(captureId, value) {
+  const d = state.detail;
+  if (!d || !captureId) return;
+  const current = (d.ref.captures || []).find((c) => c.id === captureId);
+  if (!current) return;
+  const nextMemo = String(value || '').trim().slice(0, 300);
+  if ((current.memo || '') === nextMemo) return;
+  const captures = (d.ref.captures || []).map((c) => {
+    if (c.id !== captureId) return { ...c };
+    const copy = { ...c };
+    if (nextMemo) copy.memo = nextMemo;
+    else delete copy.memo;
+    return copy;
+  });
+  try {
+    const res = await api(`/api/references/${d.id}`, { method: 'PATCH', body: { captures } });
+    applyUpdatedRef(res.reference);
+    if (state.detail === d) {
+      const memoInput = $('#captureMemoInput');
+      if (memoInput && memoInput.dataset.captureMemo === captureId) memoInput.value = nextMemo;
+      renderStrip();
+    }
+    scheduleQuietRefresh();
+    toast(nextMemo ? '컷 메모를 저장했어요.' : '컷 메모를 지웠어요.', 'success', 1500);
+  } catch (err) {
+    toast(err.message, 'error');
   }
 }
 
@@ -2909,22 +3390,22 @@ function restoreModalHtml() {
         </div>
         <div class="callout info" style="margin-top:2px">
           ${icon('info')}
-          <div class="callout-body">백업에 포함된 레퍼런스와 미디어를 복원합니다. API 키는 백업에 포함되지 않으므로 복원 후 필요하면 설정에서 다시 입력해 주세요.</div>
+          <div class="callout-body">백업을 임시 폴더에서 먼저 검증한 뒤에만 반영해요. 중간에 실패하면 기존 레퍼런스와 미디어는 그대로 유지됩니다. API 키는 백업에 포함되지 않으므로 복원 후 필요하면 설정에서 다시 입력해 주세요.</div>
         </div>
         <div class="restore-options" role="radiogroup" aria-label="복원 방식">
           <label class="restore-option ${m.mode === 'merge' ? 'selected' : ''}" data-maction="restore-mode" data-mode="merge">
             <span class="mode-radio"></span>
-            <span><b>기존 데이터에 병합 (추천)</b><span>현재 레퍼런스를 그대로 두고, 백업 항목을 새 레퍼런스로 추가합니다.</span></span>
+            <span><b>기존 데이터에 추가 (중복 포함)</b><span>현재 레퍼런스는 그대로 두고, 백업 항목을 모두 새 레퍼런스로 추가합니다. 같은 항목도 중복 추가됩니다.</span></span>
           </label>
           <label class="restore-option danger ${m.mode === 'replace' ? 'selected' : ''}" data-maction="restore-mode" data-mode="replace">
             <span class="mode-radio"></span>
-            <span><b>기존 데이터 전체 교체 (주의)</b><span>현재 레퍼런스와 로컬 미디어를 모두 지우고, 백업 내용으로 완전히 바꿉니다.</span></span>
+            <span><b>기존 데이터 전체 교체 (주의)</b><span>현재 레퍼런스와 로컬 미디어를 모두 지우고, 백업 내용으로 완전히 바꿉니다. 실패 시 기존 데이터를 되돌립니다.</span></span>
           </label>
         </div>
       </div>
       <div class="modal-foot">
         <button type="button" class="btn btn-ghost" data-maction="modal-close" ${m.busy ? 'disabled' : ''}>취소</button>
-        <button type="button" class="btn ${m.mode === 'replace' ? 'btn-danger-solid' : 'btn-primary'}" data-maction="run-restore" ${m.busy ? 'disabled' : ''}>${m.busy ? '<span class="spinner"></span> 복원 중…' : m.mode === 'replace' ? '전체 교체로 복원' : '기존 데이터에 병합'}</button>
+        <button type="button" class="btn ${m.mode === 'replace' ? 'btn-danger-solid' : 'btn-primary'}" data-maction="run-restore" ${m.busy ? 'disabled' : ''}>${m.busy ? '<span class="spinner"></span> 검증 후 복원 중…' : m.mode === 'replace' ? '전체 교체로 복원' : '기존 데이터에 추가'}</button>
       </div>
     </div>`;
 }
@@ -2970,13 +3451,18 @@ async function runRestore() {
    ========================================================================== */
 
 function resetFiltersState() {
-  state.filters = { search: '', source: 'all', axis: 'all', favorite: false, sort: 'newest' };
+  state.filters = { search: '', source: 'all', axis: 'all', favorite: false, whyEmpty: false, sort: 'newest' };
   const searchInput = $('#searchInput');
   if (searchInput) searchInput.value = '';
   const clearBtn = $('#searchClear');
   if (clearBtn) clearBtn.hidden = true;
   const sortSelect = $('#sortSelect');
   if (sortSelect) sortSelect.value = 'newest';
+  const whyBtn = $('#whyEmptyFilter');
+  if (whyBtn) {
+    whyBtn.classList.remove('active');
+    whyBtn.setAttribute('aria-pressed', 'false');
+  }
 }
 
 function setFilter(patch, { debounce = false } = {}) {
@@ -2987,6 +3473,17 @@ function setFilter(patch, { debounce = false } = {}) {
   } else {
     loadReferences();
   }
+}
+
+function setSearchTag(tag) {
+  const value = '#' + String(tag || '').replace(/^#+/, '').trim();
+  if (value === '#') return;
+  state.filters.search = value;
+  const input = $('#searchInput');
+  if (input) input.value = value;
+  const clearBtn = $('#searchClear');
+  if (clearBtn) clearBtn.hidden = false;
+  loadReferences();
 }
 
 function setView(view) {
@@ -3000,10 +3497,41 @@ function setView(view) {
    Export Menu
    ========================================================================== */
 
+function renderExportScope() {
+  const el = $('#exportScope');
+  if (!el) return;
+  const filteredActive = hasActiveFilters();
+  if (state.exportScope !== 'filtered' && state.exportScope !== 'all') {
+    state.exportScope = filteredActive ? 'filtered' : 'all';
+  }
+  const total = state.facets.total || 0;
+  const shown = state.items.length;
+  el.innerHTML = `
+    <button type="button" class="export-scope-btn ${state.exportScope === 'filtered' ? 'active' : ''}" data-export-scope="filtered" ${filteredActive ? '' : 'disabled'} aria-pressed="${state.exportScope === 'filtered'}">
+      <b>현재 결과 ${shown}건</b>
+      <small>${filteredActive ? '검색·필터에 맞는 항목만 내보내기' : '검색·필터를 적용하면 선택 가능'}</small>
+    </button>
+    <button type="button" class="export-scope-btn ${state.exportScope === 'all' ? 'active' : ''}" data-export-scope="all" aria-pressed="${state.exportScope === 'all'}">
+      <b>전체 ${total}건</b>
+      <small>지갑의 모든 레퍼런스</small>
+    </button>`;
+}
+
+function exportScopeQuery() {
+  if (state.exportScope === 'filtered' && hasActiveFilters()) {
+    return `scope=filtered&${filterQueryString()}`;
+  }
+  return 'scope=all';
+}
+
 function setExportMenu(open) {
   state.exportOpen = open;
   const menu = $('#exportMenu');
   const btn = $('#exportBtn');
+  if (open) {
+    state.exportScope = hasActiveFilters() ? 'filtered' : 'all';
+    renderExportScope();
+  }
   if (menu) menu.hidden = !open;
   if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
 }
@@ -3011,14 +3539,22 @@ function setExportMenu(open) {
 async function handleExport(type) {
   setExportMenu(false);
   if (type === 'xlsx') {
-    await downloadFrom('/api/export/xlsx', 'RefPod_reference_sheet.xlsx', '엑셀 시트(.xlsx)를 다운로드했어요. 썸네일 이미지도 함께 들어 있어요.');
+    await downloadFrom(
+      `/api/export/xlsx?${exportScopeQuery()}`,
+      'RefPod_reference_sheet.xlsx',
+      '엑셀 시트(.xlsx)를 다운로드했어요. 썸네일 이미지도 함께 들어 있어요.'
+    );
   } else if (type === 'csv') {
-    await downloadFrom('/api/export/csv', 'RefPod_reference_sheet.csv', 'CSV 파일을 다운로드했어요.');
+    await downloadFrom(
+      `/api/export/csv?${exportScopeQuery()}`,
+      'RefPod_reference_sheet.csv',
+      'CSV 파일을 다운로드했어요.'
+    );
   } else if (type === 'backup') {
     await downloadFrom('/api/backup', 'RefPod_backup.zip', '전체 백업(.zip)을 다운로드했어요.');
   } else if (type === 'tsv') {
     try {
-      const res = await fetch('/api/export/tsv');
+      const res = await fetch(`/api/export/tsv?${exportScopeQuery()}`);
       if (!res.ok) throw new Error('TSV를 만들지 못했어요.');
       const text = await res.text();
       const ok = await copyText(text);
@@ -3136,6 +3672,13 @@ function bindGlobalEvents() {
     setExportMenu(!state.exportOpen);
   });
   $('#exportMenu').addEventListener('click', (e) => {
+    const scopeBtn = e.target.closest('[data-export-scope]');
+    if (scopeBtn) {
+      if (scopeBtn.disabled) return;
+      state.exportScope = scopeBtn.dataset.exportScope === 'filtered' ? 'filtered' : 'all';
+      renderExportScope();
+      return;
+    }
     const item = e.target.closest('[data-export]');
     if (item) handleExport(item.dataset.export);
   });
@@ -3205,6 +3748,10 @@ function bindGlobalEvents() {
     state.filters.favorite = !state.filters.favorite;
     loadReferences();
   });
+  $('#whyEmptyFilter').addEventListener('click', () => {
+    state.filters.whyEmpty = !state.filters.whyEmpty;
+    loadReferences();
+  });
   $('#sourceChips').addEventListener('click', (e) => {
     const chip = e.target.closest('[data-source-filter]');
     if (!chip) return;
@@ -3254,6 +3801,7 @@ function bindGlobalEvents() {
       const id = Number(actionEl.dataset.id);
       if (action === 'favorite') toggleFavorite(id);
       else if (action === 'copy-prompt') copyDirective(findRef(id), actionEl);
+      else if (action === 'tag-search') setSearchTag(actionEl.dataset.tag);
       return;
     }
     const card = e.target.closest('.ref-card');
@@ -3342,6 +3890,14 @@ function bindGlobalEvents() {
       $('#drawerFiles').click();
     } else if (action === 'capture-frame') {
       await captureVideoFrame();
+    } else if (action === 'jump-source') {
+      await jumpToSource();
+    } else if (action === 'apply-suggestion') {
+      await applySuggestions([target.dataset.field]);
+    } else if (action === 'apply-all-suggestions') {
+      await applySuggestions(Object.keys(d.suggestions || {}));
+    } else if (action === 'restore-revision') {
+      await restoreRevision(target.dataset.revId);
     } else if (action === 'copy-image') {
       await copyCurrentImage();
     } else if (action === 'copy-full-prompt') {

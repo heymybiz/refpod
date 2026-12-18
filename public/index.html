@@ -81,6 +81,9 @@
               <svg class="icon icon-sm"><use href="#i-chevron-down"></use></svg>
             </button>
             <div class="export-menu" id="exportMenu" hidden>
+              <div class="export-menu-label">내보내기 범위</div>
+              <div class="export-scope" id="exportScope" role="group" aria-label="내보내기 범위"></div>
+              <div class="export-sep"></div>
               <div class="export-menu-label">저장 · 내보내기</div>
               <button type="button" class="export-item" data-export="xlsx">
                 <span class="export-ic"><svg class="icon"><use href="#i-table"></use></svg></span>
@@ -98,11 +101,11 @@
               <div class="export-menu-label">백업 · 복원</div>
               <button type="button" class="export-item" data-export="backup">
                 <span class="export-ic"><svg class="icon"><use href="#i-download"></use></svg></span>
-                <span><b>전체 백업 (.zip)</b><small>데이터 + 미디어 파일</small></span>
+                <span><b>전체 백업 (.zip)</b><small>데이터 + 미디어 파일 (항상 전체)</small></span>
               </button>
               <button type="button" class="export-item" data-export="restore">
                 <span class="export-ic"><svg class="icon"><use href="#i-upload"></use></svg></span>
-                <span><b>백업 복원 (.zip)</b><small>기존 데이터에 병합 또는 전체 교체</small></span>
+                <span><b>백업 복원 (.zip)</b><small>안전하게 검증 후 반영 · 추가(중복 포함) 또는 전체 교체</small></span>
               </button>
             </div>
           </div>
@@ -153,7 +156,12 @@
             </button>
             <span class="capture-or">또는 여기로 드래그 앤 드롭</span>
             <span class="capture-kbd"><kbd>Ctrl</kbd><kbd>V</kbd> 캡처 붙여넣기</span>
+            <label class="capture-open-toggle" title="체크하면 저장 직후 상세 화면을 엽니다. 기본은 저장하고 계속 이어서 수집합니다.">
+              <input type="checkbox" id="openAfterSave">
+              <span>저장 후 상세 열기</span>
+            </label>
           </div>
+          <p class="capture-limits">원본 화질 그대로 보관 · 이미지 PNG·JPG·WEBP·GIF / 영상 MP4·MOV·WEBM · 파일당 최대 400MB · 링크는 저장 즉시 목록에 담기고 미리보기는 뒤에서 준비돼요</p>
         </form>
       </section>
 
@@ -161,13 +169,17 @@
         <div class="filter-top">
           <div class="search-box">
             <svg class="icon"><use href="#i-search"></use></svg>
-            <input id="searchInput" type="text" placeholder="제목·키워드·메모·프롬프트·리포트 통합 검색" aria-label="통합 검색" spellcheck="false">
+            <input id="searchInput" type="text" placeholder="검색: 제목·태그·키워드·메모·리포트 (여러 단어 AND · #태그는 정확 일치)" aria-label="통합 검색" spellcheck="false">
             <kbd class="search-kbd">/</kbd>
             <button type="button" class="search-clear" id="searchClear" hidden aria-label="검색어 지우기"><svg class="icon icon-sm"><use href="#i-x"></use></svg></button>
           </div>
           <button type="button" class="fav-toggle" id="favFilter">
             <svg class="icon"><use href="#i-star"></use></svg>
             <span>즐겨찾기만</span>
+          </button>
+          <button type="button" class="fav-toggle" id="whyEmptyFilter" title="‘왜 골랐나’ 한 줄이 비어 있는 레퍼런스만 보기">
+            <svg class="icon"><use href="#i-pencil"></use></svg>
+            <span>이유 미작성</span>
           </button>
         </div>
         <div class="chip-row">

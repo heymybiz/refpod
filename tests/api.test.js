@@ -138,6 +138,17 @@ function startMockServer() {
           </head><body>mock page</body></html>`);
           return;
         }
+        if (pathname === '/page-fast') {
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(`<!doctype html><html><head>
+            <title>Fallback Fast Title</title>
+            <meta property="og:title" content="Mock Fast Page">
+            <meta property="og:description" content="빠른 수집 테스트용 페이지">
+            <meta property="og:site_name" content="MockFast">
+            <meta property="og:image" content="/og.png">
+          </head><body>mock fast page</body></html>`);
+          return;
+        }
         if (pathname === '/page-noimg') {
           res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
           res.end(`<!doctype html><html><head><title>No Image Page</title></head><body>no image</body></html>`);
@@ -772,9 +783,19 @@ test('6. 설정: 방식 A/B 전환, API 키 비노출, 제공사별 연결 테�
   await api('/api/settings', { method: 'PUT', body: { providers: { openrouter: { apiKey: 'or-secret-7777' } } } });
 });
 
-test('7. 방식 B: AI 6축 분석 자동 채움, 이미지 전송, 텍스트 폴백', async () => {
-  // 시드 3번(YouTube)에 mock AI 분석 실행 (썸네일+캡처 이미지가 함께 전송돼야 함)
-  const analyze = await api('/api/references/3/analyze', { method: 'POST' });
+test('7. 방식 B: AI 6축 분석 자동 채움(빈 필드만), 기존 값 보호·제안·되돌리기, 이미지 전송, 텍스트 폴백', async () => {
+  // 빈 로컬 레퍼런스에 이미지를 붙이고 mock AI 분석 실행 (썸네일+캡처 이미지가 함께 전송돼야 함)
+  const created = await api('/api/references', { method: 'POST', body: { url: '', source: 'local' } });
+  const targetId = created.data.reference.id;
+  const pngA = fs.readFileSync(path.join(TMP_DIR, 'media', 'seed_tvcf.png'));
+  const pngB = fs.readFileSync(path.join(TMP_DIR, 'media', 'seed_shotdeck.png'));
+  const up = await uploadMedia(targetId, [
+    { name: 'shot-1.png', type: 'image/png', buffer: pngA },
+    { name: 'shot-2.png', type: 'image/png', buffer: pngB },
+  ]);
+  assert.equal(up.res.status, 201);
+
+  const analyze = await api(`/api/references/${targetId}/analyze`, { method: 'POST' });
   assert.equal(analyze.res.status, 200);
   const ref = analyze.data.reference;
   assert.deepEqual(ref.axes, ['vfx', 'color']);
@@ -786,26 +807,80 @@ test('7. 방식 B: AI 6축 분석 자동 채움, 이미지 전송, 텍스트 폴
   assert.match(ref.analysis_model, /OpenAI · mock-model/);
   assert.ok(ref.analyzed_at);
   assert.equal(analyze.data.meta.fallback, false);
-  assert.ok(analyze.data.meta.imageCount >= 1);
+  assert.ok(analyze.data.meta.imageCount >= 2);
+  assert.ok(analyze.data.meta.images.sent.length >= 2);
+  assert.ok(ref.meta.lastAnalysis.sent.length >= 2);
+  assert.equal(analyze.data.kept.length, 0);
 
   const sent = mockState.lastOpenAI.body;
   assert.equal(sent.model, 'mock-model');
   const userContent = sent.messages[1].content;
   assert.ok(Array.isArray(userContent));
-  assert.ok(userContent[0].type === 'text' && userContent[0].text.includes('YouTube'));
+  assert.ok(userContent[0].type === 'text' && userContent[0].text.includes('출처:'));
   const imageParts = userContent.filter((p) => p.type === 'image_url');
-  assert.ok(imageParts.length >= 1);
+  assert.ok(imageParts.length >= 2);
   assert.ok(imageParts[0].image_url.url.startsWith('data:image/'));
 
-  // JSON을 무시하는 모델도 텍스트 파서로 폴백
+  // 사람이 직접 수정한 필드는 AI 재분석이 덮어쓰지 않고 제안(suggestions)으로만 돌려준다.
+  const humanEdit = await api(`/api/references/${targetId}`, {
+    method: 'PATCH',
+    body: { keywords: '사람이 고친 키워드', why: '사람이 적은 이유' },
+  });
+  assert.equal(humanEdit.res.status, 200);
+  const reanalyze = await api(`/api/references/${targetId}/analyze`, { method: 'POST' });
+  assert.equal(reanalyze.res.status, 200);
+  assert.deepEqual(reanalyze.data.applied, {});
+  assert.equal(reanalyze.data.reference.keywords, '사람이 고친 키워드');
+  assert.equal(reanalyze.data.reference.why, '사람이 적은 이유');
+  assert.equal(reanalyze.data.suggestions.keywords, '모의 네온 · 젖은 노면');
+  assert.equal(reanalyze.data.suggestions.why, '자동 분석이 제안한 선정 이유');
+  assert.ok(reanalyze.data.kept.includes('keywords'));
+  assert.ok(reanalyze.data.kept.includes('why'));
+
+  // 제안을 명시적으로 적용(overwrite)하면 이전 값 스냅샷이 남고, 되돌리기로 복구할 수 있다.
+  const applied = await api(`/api/references/${targetId}/apply-analysis`, {
+    method: 'POST',
+    body: {
+      fields: { keywords: reanalyze.data.suggestions.keywords, why: reanalyze.data.suggestions.why },
+      source: 'ai',
+      mode: 'overwrite',
+    },
+  });
+  assert.equal(applied.res.status, 200);
+  assert.equal(applied.data.reference.keywords, '모의 네온 · 젖은 노면');
+  assert.ok(applied.data.revision && applied.data.revision.id);
+  const revs = await api(`/api/references/${targetId}/revisions`);
+  assert.ok(revs.data.revisions.length >= 2);
+  const humanSnapshot = revs.data.revisions.find((r) => r.fields && r.fields.keywords === '사람이 고친 키워드');
+  assert.ok(humanSnapshot, 'human edit snapshot saved');
+  const restored = await api(`/api/references/${targetId}/revisions/${humanSnapshot.id}/restore`, { method: 'POST' });
+  assert.equal(restored.res.status, 200);
+  assert.equal(restored.data.reference.keywords, '사람이 고친 키워드');
+  assert.equal(restored.data.reference.why, '사람이 적은 이유');
+  assert.ok(restored.data.revisions.some((r) => r.label === '되돌리기 전'));
+
+  // 명시적 overwrite 분석은 덮어쓰되 스냅샷을 남긴다.
+  const overwrite = await api(`/api/references/${targetId}/analyze`, { method: 'POST', body: { mode: 'overwrite' } });
+  assert.equal(overwrite.res.status, 200);
+  assert.equal(overwrite.data.reference.keywords, '모의 네온 · 젖은 노면');
+  assert.ok(overwrite.data.revision && overwrite.data.revision.id);
+
+  // JSON을 무시하는 모델도 텍스트 파서로 폴백 (이미지 없는 빈 레퍼런스 -> 메타데이터만 전송)
+  const created2 = await api('/api/references', { method: 'POST', body: { url: '', source: 'local' } });
+  const targetId2 = created2.data.reference.id;
   await api('/api/settings', { method: 'PUT', body: { providers: { openai: { model: 'plain-model' } } } });
-  const fallback = await api('/api/references/2/analyze', { method: 'POST' });
+  const fallback = await api(`/api/references/${targetId2}/analyze`, { method: 'POST' });
   assert.equal(fallback.res.status, 200);
   assert.equal(fallback.data.meta.fallback, true);
+  assert.equal(fallback.data.meta.imageCount, 0);
+  assert.deepEqual(fallback.data.meta.images.sent, []);
   assert.equal(fallback.data.reference.report, MOCK_REPORT);
   assert.equal(fallback.data.reference.analysis_mode, 'ai');
   assert.deepEqual(fallback.data.reference.axes, ['lighting', 'color']);
   assert.ok(fallback.data.reference.prompt_directive.includes('neon backlight'));
+  const fbContent = mockState.lastOpenAI.body.messages[1].content;
+  const fbImages = Array.isArray(fbContent) ? fbContent.filter((p) => p.type === 'image_url') : [];
+  assert.equal(fbImages.length, 0);
 
   // 모델 복구
   await api('/api/settings', { method: 'PUT', body: { providers: { openai: { model: 'mock-model' } } } });
@@ -1072,9 +1147,14 @@ test('10. OAuth 연결: Grok(디바이스 코드), ChatGPT(루프백 PKCE), Gemi
   assert.equal(mockState.lastCodex.body.stream, true);
   assert.equal(mockState.lastCodex.body.input[0].content[0].type, 'input_text');
 
-  // Codex OAuth 로 분석: SSE 델타 결합 + 이미지(input_image) 전송
-  const refList = (await api('/api/references?sort=no')).data.items;
-  const codexTarget = refList.find((r) => r.thumbnail) || refList[0];
+  // Codex OAuth 로 분석: SSE 델타 결합 + 이미지(input_image) 전송 (빈 레퍼런스 대상)
+  const codexCreated = await api('/api/references', { method: 'POST', body: { url: '', source: 'local' } });
+  const codexTarget = codexCreated.data.reference;
+  const codexPng = fs.readFileSync(path.join(TMP_DIR, 'media', 'seed_tvcf.png'));
+  const codexUp = await uploadMedia(codexTarget.id, [
+    { name: 'codex-shot.png', type: 'image/png', buffer: codexPng },
+  ]);
+  assert.equal(codexUp.res.status, 201);
   const oaiAnalyze = await api(`/api/references/${codexTarget.id}/analyze`, { method: 'POST' });
   assert.equal(oaiAnalyze.res.status, 200);
   assert.equal(oaiAnalyze.data.reference.keywords, '모의 네온 · 젖은 노면');
@@ -1149,7 +1229,13 @@ test('10. OAuth 연결: Grok(디바이스 코드), ChatGPT(루프백 PKCE), Gemi
   assert.equal(mockState.lastAgy.args[mockState.lastAgy.args.indexOf('--output-format') + 1], 'json');
   assert.deepEqual(mockState.lastAgy.files, []);
 
-  const agyTarget = refList.find((r) => r.captures && r.captures.length >= 2) || refList[0];
+  // Gemini 분석도 빈 레퍼런스에 이미지를 붙여 실행 (기존 값 보호 동작과 무관하게 채움 검증)
+  const agyCreated = await api('/api/references', { method: 'POST', body: { url: '', source: 'local' } });
+  const agyTarget = agyCreated.data.reference;
+  const agyUp = await uploadMedia(agyTarget.id, [
+    { name: 'agy-shot.png', type: 'image/png', buffer: fs.readFileSync(path.join(TMP_DIR, 'media', 'seed_shotdeck.png')) },
+  ]);
+  assert.equal(agyUp.res.status, 201);
   const gAnalyze = await api(`/api/references/${agyTarget.id}/analyze`, { method: 'POST' });
   assert.equal(gAnalyze.res.status, 200);
   assert.equal(gAnalyze.data.reference.keywords, '모의 네온 · 젖은 노면');
@@ -1212,4 +1298,211 @@ test('10. OAuth 연결: Grok(디바이스 코드), ChatGPT(루프백 PKCE), Gemi
   );
   assert.equal(failed.text, '');
   assert.equal(failed.errorMessage, 'quota exceeded');
+});
+
+test('11. 업그레이드: 원본 보존·빠른 수집·검색/필터 내보내기·캡처 원본 이동·복원 안전성', async () => {
+  const crypto = require('node:crypto');
+
+  // (a) 원본 이미지 보존: 원본 PNG + 미리보기 JPEG를 함께 업로드
+  const created = await api('/api/references', { method: 'POST', body: { url: '', source: 'local' } });
+  const refId = created.data.reference.id;
+  const originalPng = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    Buffer.from('refpod-original-png-alpha-\x00\x01\x02\xff', 'latin1'),
+  ]);
+  const previewJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, ...Buffer.from('preview-jpeg-data'), 0xff, 0xd9]);
+  const form = new FormData();
+  form.append('files', new Blob([originalPng], { type: 'image/png' }), 'alpha-original.png');
+  form.append('preview_0', new Blob([previewJpg], { type: 'image/jpeg' }), 'alpha-original.preview.jpg');
+  const upRes = await realFetch(`${baseUrl}/api/references/${refId}/media`, { method: 'POST', body: form });
+  const upData = await upRes.json();
+  assert.equal(upRes.status, 201);
+  const cap = upData.added[0];
+  assert.equal(cap.type, 'image');
+  assert.equal(cap.sha256, crypto.createHash('sha256').update(originalPng).digest('hex'));
+  assert.equal(cap.size, originalPng.length);
+  assert.equal(cap.mime, 'image/png');
+  assert.ok(cap.previewUrl && cap.previewUrl !== cap.url);
+  const originalPath = path.join(TMP_DIR, 'media', cap.url.slice('/media/'.length));
+  const previewPath = path.join(TMP_DIR, 'media', cap.previewUrl.slice('/media/'.length));
+  assert.ok(fs.readFileSync(originalPath).equals(originalPng), 'original bytes preserved (no JPEG flattening)');
+  assert.ok(fs.existsSync(previewPath), 'preview stored separately');
+
+  // 미리보기·원본 파일은 캡처 삭제 시 함께 정리된다
+  const tmpRef = await api('/api/references', { method: 'POST', body: { url: '', source: 'local' } });
+  const tmpId = tmpRef.data.reference.id;
+  const tmpForm = new FormData();
+  tmpForm.append('files', new Blob([originalPng], { type: 'image/png' }), 'tmp-original.png');
+  tmpForm.append('preview_0', new Blob([previewJpg], { type: 'image/jpeg' }), 'tmp-original.preview.jpg');
+  const tmpUp = await (await realFetch(`${baseUrl}/api/references/${tmpId}/media`, { method: 'POST', body: tmpForm })).json();
+  const tmpCap = tmpUp.added[0];
+  const tmpUrlFile = path.join(TMP_DIR, 'media', tmpCap.url.slice('/media/'.length));
+  const tmpPreviewFile = path.join(TMP_DIR, 'media', tmpCap.previewUrl.slice('/media/'.length));
+  assert.ok(fs.existsSync(tmpUrlFile) && fs.existsSync(tmpPreviewFile));
+  const tmpDel = await api(`/api/references/${tmpId}/captures/${tmpCap.id}`, { method: 'DELETE' });
+  assert.equal(tmpDel.res.status, 200);
+  assert.equal(fs.existsSync(tmpUrlFile), false);
+  assert.equal(fs.existsSync(tmpPreviewFile), false);
+  await api(`/api/references/${tmpId}`, { method: 'DELETE' });
+
+  // (b) 원본 영상 장면 이동 메타데이터: 영상 업로드 후 프레임 캡처에 sourceVideoId/timeMs 기록
+  const videoUp = await uploadMedia(refId, [
+    { name: 'scene.mp4', type: 'video/mp4', buffer: Buffer.from('fake-mp4-data-for-upgrade-test') },
+  ]);
+  assert.equal(videoUp.res.status, 201);
+  const videoCap = videoUp.data.added[0];
+  assert.equal(videoCap.type, 'video');
+
+  const frameForm = new FormData();
+  frameForm.append('files', new Blob([originalPng], { type: 'image/png' }), 'frame_12_4s.png');
+  frameForm.append('captureMeta', JSON.stringify({ sourceVideoId: videoCap.id, timeMs: 12400 }));
+  const frameRes = await realFetch(`${baseUrl}/api/references/${refId}/media`, { method: 'POST', body: frameForm });
+  const frameData = await frameRes.json();
+  assert.equal(frameRes.status, 201);
+  const frameCap = frameData.added[0];
+  assert.equal(frameCap.sourceVideoId, videoCap.id);
+  assert.equal(frameCap.timeMs, 12400);
+
+  // 존재하지 않는 원본 영상 ID는 무시된다
+  const bogusForm = new FormData();
+  bogusForm.append('files', new Blob([originalPng], { type: 'image/png' }), 'frame_bogus.png');
+  bogusForm.append('captureMeta', JSON.stringify({ sourceVideoId: 'cap_missing', timeMs: 500 }));
+  const bogusData = await (await realFetch(`${baseUrl}/api/references/${refId}/media`, { method: 'POST', body: bogusForm })).json();
+  assert.equal(bogusData.added[0].sourceVideoId, undefined);
+  assert.equal(bogusData.added[0].timeMs, undefined);
+
+  // PATCH로 캡처 목록을 저장해도 원본 메타·장면 이동 정보가 유지된다
+  const current = (await api(`/api/references/${refId}`)).data.reference;
+  const patchCaps = await api(`/api/references/${refId}`, { method: 'PATCH', body: { captures: current.captures } });
+  assert.equal(patchCaps.res.status, 200);
+  const patchedFrame = patchCaps.data.reference.captures.find((c) => c.id === frameCap.id);
+  assert.equal(patchedFrame.sourceVideoId, videoCap.id);
+  assert.equal(patchedFrame.timeMs, 12400);
+  const patchedImage = patchCaps.data.reference.captures.find((c) => c.id === cap.id);
+  assert.equal(patchedImage.sha256, cap.sha256);
+  assert.equal(patchedImage.previewUrl, cap.previewUrl);
+
+  // (c) 빠른 수집: background=true는 즉시 응답하고 제목·썸네일은 뒤에서 보완
+  const t0 = Date.now();
+  const fast = await api('/api/references', { method: 'POST', body: { url: `${mockBase}/page-fast`, background: true } });
+  assert.equal(fast.res.status, 201);
+  assert.equal(fast.data.pending, true);
+  assert.equal(fast.data.duplicate, false);
+  assert.ok(Date.now() - t0 < 1000);
+  const fastId = fast.data.reference.id;
+  let fastRef = fast.data.reference;
+  for (let i = 0; i < 60 && fastRef.title !== 'Mock Fast Page'; i++) {
+    await new Promise((r) => setTimeout(r, 50));
+    fastRef = (await api(`/api/references/${fastId}`)).data.reference;
+  }
+  assert.equal(fastRef.title, 'Mock Fast Page');
+  assert.ok(fastRef.thumbnail.startsWith('/media/og_'));
+
+  // 중복 링크는 상세를 강제로 열지 않고 기존 항목 번호만 안내
+  const dupFast = await api('/api/references', { method: 'POST', body: { url: `${mockBase}/page-fast`, background: true } });
+  assert.equal(dupFast.data.duplicate, true);
+  assert.match(dupFast.data.notice.message, /이미 수집한 레퍼런스예요\. \(No\. \d+\)/);
+  assert.doesNotMatch(dupFast.data.notice.message, /열었어요/);
+
+  // (d) 검색: 여러 단어 AND, #태그 정확 일치, 선정 이유 없음 필터
+  const a = await api('/api/references', { method: 'POST', body: { url: '', source: 'local' } });
+  const idA = a.data.reference.id;
+  await api(`/api/references/${idA}`, {
+    method: 'PATCH',
+    body: { title: '골목 역광 테스트', keywords: '도시', tags: ['역광', '골목'], why: '' },
+  });
+  const b = await api('/api/references', { method: 'POST', body: { url: '', source: 'local' } });
+  const idB = b.data.reference.id;
+  await api(`/api/references/${idB}`, {
+    method: 'PATCH',
+    body: { title: '역광만 있는 항목', keywords: '역광', tags: ['야간'], why: '이유 있음' },
+  });
+
+  const multi = await api('/api/references?search=' + encodeURIComponent('골목 역광'));
+  assert.deepEqual(multi.data.items.map((r) => r.id), [idA]);
+  const tagSearch = await api('/api/references?search=' + encodeURIComponent('#역광'));
+  assert.ok(tagSearch.data.items.some((r) => r.id === idA));
+  assert.equal(tagSearch.data.items.some((r) => r.id === idB), false);
+  assert.ok(tagSearch.data.items.every((r) => (r.tags || []).includes('역광')));
+  const whyEmpty = await api('/api/references?whyEmpty=1&sort=no');
+  assert.ok(whyEmpty.data.items.some((r) => r.id === idA));
+  assert.equal(whyEmpty.data.items.some((r) => r.id === idB), false);
+  assert.ok(whyEmpty.data.items.every((r) => !String(r.why || '').trim()));
+
+  // (e) 내보내기 범위: 검색 결과만 vs 전체
+  const filteredCsvRes = await realFetch(
+    baseUrl + '/api/export/csv?scope=filtered&search=' + encodeURIComponent('골목 역광')
+  );
+  assert.equal(filteredCsvRes.status, 200);
+  const filteredCsv = Buffer.from(await filteredCsvRes.arrayBuffer()).toString('utf8');
+  const filteredLines = filteredCsv.split('\r\n').filter(Boolean);
+  assert.equal(filteredLines.length, 2);
+  assert.ok(filteredCsv.includes('골목 역광 테스트'));
+  assert.equal(filteredCsv.includes('역광만 있는 항목'), false);
+
+  const allCsvRes = await realFetch(baseUrl + '/api/export/csv?scope=all');
+  const allCsv = Buffer.from(await allCsvRes.arrayBuffer()).toString('utf8');
+  assert.ok(allCsv.split('\r\n').filter(Boolean).length > 2);
+  assert.ok(allCsv.includes('역광만 있는 항목'));
+
+  const filteredTsvRes = await realFetch(
+    baseUrl + '/api/export/tsv?scope=filtered&search=' + encodeURIComponent('골목 역광')
+  );
+  const filteredTsv = await filteredTsvRes.text();
+  assert.equal(filteredTsv.split('\n').filter(Boolean).length, 2);
+
+  const filteredXlsxRes = await realFetch(
+    baseUrl + '/api/export/xlsx?scope=filtered&search=' + encodeURIComponent('골목 역광')
+  );
+  const filteredXlsx = Buffer.from(await filteredXlsxRes.arrayBuffer());
+  const filteredWb = new ExcelJS.Workbook();
+  await filteredWb.xlsx.load(filteredXlsx);
+  assert.equal(filteredWb.getWorksheet('레퍼런스 시트').rowCount, 5);
+
+  // (f) 백업/복원: 원본 메타·장면 이동 정보가 ZIP 왕복 후에도 유지, 손상된 ZIP은 기존 데이터를 건드리지 않음
+  const backupRes = await realFetch(baseUrl + '/api/backup');
+  const backupBuf = Buffer.from(await backupRes.arrayBuffer());
+  const zip = new AdmZip(backupBuf);
+  const manifest = JSON.parse(zip.getEntry('manifest.json').getData().toString('utf8'));
+  assert.ok(manifest.mediaBytes > 0);
+  assert.ok(manifest.mediaCount > 0);
+  const beforeCount = (await api('/api/health')).data.counts.references;
+
+  const badForm = new FormData();
+  badForm.append('file', new Blob([Buffer.from('not-a-zip')], { type: 'application/zip' }), 'bad.zip');
+  const badRestore = await realFetch(baseUrl + '/api/restore?mode=replace', { method: 'POST', body: badForm });
+  assert.equal(badRestore.status, 400);
+  assert.equal((await api('/api/health')).data.counts.references, beforeCount);
+  const stillThere = await api(`/api/references/${refId}`);
+  assert.equal(stillThere.res.status, 200);
+  assert.ok(fs.existsSync(originalPath), 'existing media intact after failed restore');
+
+  const badZip = new AdmZip();
+  badZip.addFile('references.json', Buffer.from(JSON.stringify({ nope: true }), 'utf8'));
+  const badForm2 = new FormData();
+  badForm2.append('file', new Blob([badZip.toBuffer()], { type: 'application/zip' }), 'bad-refs.zip');
+  const badRestore2 = await realFetch(baseUrl + '/api/restore?mode=replace', { method: 'POST', body: badForm2 });
+  assert.equal(badRestore2.status, 400);
+  assert.equal((await api('/api/health')).data.counts.references, beforeCount);
+
+  const mergeForm = new FormData();
+  mergeForm.append('file', new Blob([backupBuf], { type: 'application/zip' }), 'refpod-backup.zip');
+  const mergeRes = await realFetch(baseUrl + '/api/restore?mode=merge', { method: 'POST', body: mergeForm });
+  assert.equal(mergeRes.status, 200);
+  const mergeData = await mergeRes.json();
+  assert.equal(mergeData.ok, true);
+  const restoredList = (await api('/api/references?sort=no')).data.items;
+  assert.equal(restoredList.length, beforeCount * 2);
+  const restoredFrameRef = restoredList.find((r) => (r.captures || []).some((c) => c.id === frameCap.id));
+  assert.ok(restoredFrameRef, 'restored reference with frame capture exists');
+  const restoredFrame = restoredFrameRef.captures.find((c) => c.id === frameCap.id);
+  const restoredVideo = restoredFrameRef.captures.find((c) => c.id === videoCap.id);
+  assert.ok(restoredVideo, 'restored source video capture exists');
+  assert.equal(restoredFrame.sourceVideoId, videoCap.id);
+  assert.equal(restoredFrame.timeMs, 12400);
+  const restoredImage = restoredFrameRef.captures.find((c) => c.id === cap.id);
+  assert.ok(restoredImage, 'restored original image capture exists');
+  assert.equal(restoredImage.sha256, cap.sha256);
+  assert.equal(restoredImage.previewUrl, cap.previewUrl);
+  assert.equal(restoredImage.size, originalPng.length);
 });

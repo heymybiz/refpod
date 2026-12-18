@@ -240,6 +240,61 @@ function sanitizeDownloadName(name, fallback = 'refpod') {
   return cleaned || fallback;
 }
 
+function isAllowedMediaUrlValue(value) {
+  if (typeof value !== 'string' || !value) return false;
+  if (/^\/media\/[A-Za-z0-9._-]+$/.test(value)) return true;
+  if (/^https?:\/\//i.test(value)) {
+    try {
+      const u = new URL(value);
+      return u.protocol === 'http:' || u.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * 캡처(스틸·영상) 레코드를 안전하게 정규화한다.
+ * 원본 보존 메타데이터(해시·크기·미리보기)와 원본 영상 장면 이동 정보(sourceVideoId/timeMs)를 유지한다.
+ */
+function normalizeCapture(raw, options = {}) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (!isAllowedMediaUrlValue(raw.url)) return null;
+  const cap = {
+    id:
+      typeof raw.id === 'string' && raw.id
+        ? raw.id.slice(0, 80)
+        : 'cap_' + crypto.randomUUID().slice(0, 10),
+    url: raw.url,
+    type: raw.type === 'video' ? 'video' : 'image',
+    name: typeof raw.name === 'string' ? raw.name.slice(0, 300) : '',
+    addedAt:
+      typeof raw.addedAt === 'string' && raw.addedAt ? raw.addedAt : new Date().toISOString(),
+  };
+  if (isAllowedMediaUrlValue(raw.previewUrl) && raw.previewUrl !== raw.url) {
+    cap.previewUrl = raw.previewUrl;
+  }
+  if (typeof raw.size === 'number' && Number.isFinite(raw.size) && raw.size >= 0) {
+    cap.size = Math.round(raw.size);
+  }
+  if (typeof raw.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(raw.sha256)) {
+    cap.sha256 = raw.sha256.toLowerCase();
+  }
+  if (typeof raw.mime === 'string' && raw.mime) cap.mime = raw.mime.slice(0, 80);
+  if (typeof raw.sourceVideoId === 'string' && raw.sourceVideoId) {
+    cap.sourceVideoId = raw.sourceVideoId.slice(0, 80);
+  }
+  if (typeof raw.timeMs === 'number' && Number.isFinite(raw.timeMs) && raw.timeMs >= 0) {
+    cap.timeMs = Math.round(raw.timeMs);
+  }
+  if (typeof raw.memo === 'string' && raw.memo.trim()) {
+    cap.memo = raw.memo.trim().slice(0, 300);
+  }
+  void options;
+  return cap;
+}
+
 module.exports = {
   IMAGE_EXT_MIME,
   VIDEO_EXT_MIME,
@@ -248,6 +303,7 @@ module.exports = {
   mimeFromExt,
   uploadKind,
   isLocalMediaUrl,
+  isAllowedMediaUrlValue,
   mediaUrlToFilePath,
   removeMediaFiles,
   getMediaStats,
@@ -256,4 +312,5 @@ module.exports = {
   loadImageAsBase64,
   decodeHtmlEntities,
   sanitizeDownloadName,
+  normalizeCapture,
 };

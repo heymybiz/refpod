@@ -650,26 +650,55 @@ function normalizeAnalysisFields(obj, rawText) {
 }
 
 async function collectImagesForRef(ref, mediaDir) {
-  const urls = [];
-  const push = (u) => {
-    if (typeof u === 'string' && u && !urls.includes(u)) urls.push(u);
+  const candidates = [];
+  const push = (url, label, previewUrl) => {
+    if (typeof url !== 'string' || !url) return;
+    if (candidates.some((c) => c.url === url)) return;
+    candidates.push({
+      url,
+      label: label || '이미지',
+      previewUrl: typeof previewUrl === 'string' && previewUrl ? previewUrl : '',
+    });
   };
-  push(ref.thumbnail);
+  const thumbCap = (ref.captures || []).find((c) => c.url === ref.thumbnail && c.type === 'image');
+  push(ref.thumbnail, '대표 썸네일', thumbCap && thumbCap.previewUrl);
   for (const cap of ref.captures || []) {
-    if (cap && cap.type === 'image') push(cap.url);
+    if (cap && cap.type === 'image') push(cap.url, cap.name || '캡처', cap.previewUrl);
   }
   const images = [];
+  const sent = [];
+  const skipped = [];
   let totalBytes = 0;
   const maxTotal = 13 * 1024 * 1024;
-  for (const url of urls) {
-    if (images.length >= 6) break;
-    const loaded = await loadImageAsBase64(url, { mediaDir, maxBytes: 4.5 * 1024 * 1024 });
-    if (!loaded.ok) continue;
-    if (totalBytes + loaded.bytes > maxTotal && images.length > 0) continue;
+  const maxPerImage = 4.5 * 1024 * 1024;
+  for (const cand of candidates) {
+    if (images.length >= 6) {
+      skipped.push({ url: cand.url, label: cand.label, reason: 'LIMIT_COUNT' });
+      continue;
+    }
+    let usedPreview = false;
+    let loaded = null;
+    if (cand.previewUrl) {
+      loaded = await loadImageAsBase64(cand.previewUrl, { mediaDir, maxBytes: maxPerImage });
+      if (loaded.ok) usedPreview = true;
+    }
+    if (!loaded || !loaded.ok) {
+      loaded = await loadImageAsBase64(cand.url, { mediaDir, maxBytes: maxPerImage });
+      usedPreview = false;
+    }
+    if (!loaded.ok) {
+      skipped.push({ url: cand.url, label: cand.label, reason: loaded.reason || 'LOAD_FAILED' });
+      continue;
+    }
+    if (totalBytes + loaded.bytes > maxTotal && images.length > 0) {
+      skipped.push({ url: cand.url, label: cand.label, reason: 'LIMIT_TOTAL_BYTES' });
+      continue;
+    }
     images.push({ mime: loaded.mime, base64: loaded.base64, bytes: loaded.bytes });
+    sent.push({ url: cand.url, label: cand.label, bytes: loaded.bytes, usedPreview });
     totalBytes += loaded.bytes;
   }
-  return images;
+  return { images, sent, skipped };
 }
 
 async function runAnalysis({ ref, configStore, mediaDir, oauthManager = null }) {
@@ -698,7 +727,8 @@ async function runAnalysis({ ref, configStore, mediaDir, oauthManager = null }) 
     );
   }
 
-  const images = await collectImagesForRef(ref, mediaDir);
+  const collected = await collectImagesForRef(ref, mediaDir);
+  const images = collected.images;
   const result = await callProvider(
     cfg,
     {
@@ -722,6 +752,7 @@ async function runAnalysis({ ref, configStore, mediaDir, oauthManager = null }) 
     provider: cfg.provider,
     model: cfg.model,
     imageCount: images.length,
+    images: { sent: collected.sent, skipped: collected.skipped },
     fallback: !parsedObj,
     usage: result.usage || null,
   };
