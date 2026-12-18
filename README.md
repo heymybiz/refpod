@@ -251,3 +251,6 @@ Google Sheets 붙여넣기 호환을 위해 TSV에서는 줄바꿈을 `\n` 문�
 
 **Q. YouTube 임베드 플레이어가 검게 보여요.**
 임베드 재생에는 인터넷 연결이 필요하며, 일부 네트워크·브라우저 확장 프로그램이 YouTube 임베드를 차단할 수 있습니다. 이때도 `YouTube에서 열기` 버튼과 썸네일·캡처는 정상 동작합니다.
+
+**Q. Firebase 같은 곳에 올려서 외부에서도 접속할 수 있나요?**
+현재 RefPod은 이 PC의 로컬 파일(`data/refpod.db`, `data/media/`)과 로컬 OAuth/CLI 로그인을 전제로 하고, 인증 기능이 없어 **그대로는 외부 배포용이 아닙니다.** Firebase Hosting은 정적 파일만 제공하고, Node 서버를 돌리는 Firebase App Hosting(Cloud Run)은 디스크가 인메모리(비영속)라 SQLite·업로드 파일이 유지되지 않으며 Blaze 요금제가 필요합니다. 외부 접속이 필요하면 ① 인증 추가 후 Cloudflare Tunnel/Tailscale 등으로 이 PC를 안전하게 노출하거나, ② 영속 볼륨이 있는 컨테이너 호스팅으로 이전하는 방법을 검토하세요. 자세한 내용은 `HANDOVER.md` 10-4절 참고.

@@ -502,6 +502,32 @@ D:\Saas\Refpod\
 
 ---
 
+### 10-4. 외부 접속(배포) 검토 — Google Firebase (2026-12-18)
+
+**질문:** Firebase에 올리면 외부에서도 접속 가능한가?
+
+**결론: 현재 RefPod을 Firebase Hosting에 그대로 올려서 외부 접속하는 것은 불가능하다.** Firebase Hosting은 정적 파일(HTML/JS/CSS)만 제공하므로 이 앱의 핵심인 Express API·SQLite DB·미디어 업로드가 동작하지 않는다. Node 서버를 돌릴 수 있는 **Firebase App Hosting**도 내부적으로 **Cloud Run**을 쓰는데, 다음 제약 때문에 현재 구조와 맞지 않는다.
+
+| 제약 | 내용 | RefPod 영향 |
+|---|---|---|
+| 로컬 디스크 비영속 | Cloud Run 컨테이너 파일시스템은 **인메모리**이며 인스턴스가 재시작·교체·재배포되면 사라짐. 인스턴스 간 공유도 안 됨 | `data/refpod.db`(SQLite WAL), `data/media/`, `data/config.json`이 유실되거나 인스턴스마다 달라짐 |
+| 바인딩 | Cloud Run은 `0.0.0.0` + `$PORT`로 수신해야 함 | `server/index.js`가 `127.0.0.1` 하드코딩 → 시작 즉시 헬스체크 실패 (수정 필요) |
+| 인증 없음 | 현재 서버는 인증이 없어 로컬 1인 전용 | 공개 URL이 되면 누구나 지갑 열람·삭제·업로드 가능, 연결된 OAuth AI 쿼터 도용 가능 → **배포 전 비밀번호/토큰 인증 필수** |
+| OAuth 로그인 흐름 | OpenAI 루프백(내 PC `localhost:1455`), Codex/Grok CLI 파일 가져오기, Antigravity `agy` CLI 브리지는 모두 이 PC의 로컬 환경 전제 | 클라우드 컨테이너에서는 로그인 콜백이 사용자 PC로 가지 않고 CLI도 없음 → **API 키 연결만 동작** (또는 웹 OAuth 리다이렉트 방식으로 재설계) |
+| 요금제 | Firebase App Hosting은 **Blaze(종량제) 플랜** 필요 | 현재 Firebase 계정(`heymybiz@gmail.com`)에 RefPod 프로젝트 없음(기존 `cozyo-seoul`, `realkorea-travel`만 존재). 새 프로젝트·결제 연결 필요 |
+| 저장소 연결 | App Hosting은 GitHub 저장소 연동(Developer Connect)으로 빌드 | `heymybiz/refpod` 연결은 가능하나 위 제약 해결이 선행되어야 함 |
+
+**Firebase로 가려면 필요한 선행 작업(대규모):** ① 비밀번호/세션 인증 추가, ② DB를 Firestore/Cloud SQL 등으로 이전, ③ 미디어를 Cloud Storage로 이전, ④ `HOST=0.0.0.0` 바인딩 및 Docker/빌드 설정, ⑤ OAuth를 웹 리다이렉트 방식으로 재설계하거나 API 키 전용으로 전환, ⑥ Blaze 결제 활성화. → "올리기만 하면 되는" 수준이 아니라 백엔드 재설계에 가까움.
+
+**대안 (현재 코드 거의 그대로 + 외부 접속)**
+1. **터널 + 인증(가장 빠름):** 이 PC에서 RefPod을 계속 실행하고 Cloudflare Tunnel(무료, Cloudflare Access 이메일 인증 결합) 또는 Tailscale Serve/Funnel로 노출. 데이터·OAuth·미디어가 로컬에 그대로 남아 변경 최소. 단, 앱 자체 인증이 없으므로 터널 제공자의 접근 제어(Cloudflare Access 등)나 간단한 비밀번호 게이트가 반드시 필요하고, 사내 보안망의 도메인 허용 목록에 터널 도메인이 포함되는지 확인 필요.
+2. **영속 볼륨이 있는 컨테이너 호스팅:** Fly.io(volume), Render/Railway(disk), VPS 등에 Dockerfile로 배포하고 `data/`를 볼륨에 마운트. `HOST=0.0.0.0` 바인딩·인증 추가는 동일하게 필요.
+3. **Firebase App Hosting:** 위 선행 작업(인증·DB/스토리지 이전·OAuth 재설계·Blaze) 완료 후에만 현실적.
+
+**진행 상태:** 검토만 완료. 사용자 결정(어떤 방식으로 외부 접속할지, 인증 방식, Firebase 프로젝트/결제) 전까지 배포 코드·설정은 변경하지 않음.
+
+---
+
 ## 11. 알려진 제약 및 주의사항
 
 - **차단 사이트:** Instagram·Threads·Xiaohongshu·TikTok 등은 로그인/보안 정책으로 OG 수집이 실패할 수 있음 → 오류 대신 안내 + `Ctrl+V` 첨부 유도
@@ -550,7 +576,8 @@ D:\Saas\Refpod\
 | 2026-12-18 | OAuth 연결(GPT·Gemini·Grok) 가능성 조사 — 공식 OAuth 부재·CLI 토큰 재사용 위험 확인, API 키 유지 + xAI 제공사 추가 권장 (코드 미반영) |
 | 2026-12-18 | 인수인계서(`HANDOVER.md`) 작성, `npm test` 9/9 재확인 |
 | 2026-12-17 | xAI(Grok) API 키 제공사 추가 + **OAuth 로그인 연결 구현**(OpenAI Codex 루프백 PKCE, xAI 디바이스 코드, Google Antigravity CLI 브리지, CLI 로그인 가져오기, 토큰 자동 갱신). 테스트 10/10·E2E 13단계 통과, 세 제공사 실측 연결 테스트 OK, `data/config.json` 세 제공사 OAuth 연결 완료 |
-| 2026-12-18 | **사용성·안전성 업그레이드(P0/P1)**: 원본 이미지 보존(해시·미리보기 분리), 분석 비파괴 적용(제안·이전 버전 되돌리기·전송 이미지 표시), 스테이징 복원, 빠른 수집(저장하고 계속), 검색 AND·`#태그`·이유 없음 필터, 필터 범위 내보내기, 캡처→원본 영상 장면 이동. 테스트 11/11·E2E 13단계 통과, README/HANDOVER 갱신 |
+| 2026-12-18 | **사용성·안전성 업그레이드(P0/P1)**: 원본 이미지 보존(해시·미리보기 분리), 분석 비파괴 적용(제안·이전 버전 되돌리기·전송 이미지 표시), 스테이징 복원, 빠른 수집(저장하고 계속), 검색 AND·`#태그`·이유 없음 필터, 필터 범위 내보내기, 캡처→원본 영상 장면 이동. 테스트 11/11·E2E 13단계 통과, README/HANDOVER 갱신. GitHub 푸시(`cdb45ef`) |
+| 2026-12-18 | 외부 접속(배포) 검토: Firebase Hosting은 정적 전용, App Hosting(Cloud Run)은 인메모리 디스크·인증 부재·로컬 OAuth/CLI 의존·Blaze 필요로 현 구조 그대로 배포 불가 → 10-4에 정리. 로컬 서버 새 코드로 재시작 |
 
 ---
 
