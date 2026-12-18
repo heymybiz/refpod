@@ -589,6 +589,7 @@ D:\Saas\Refpod\
 | 2026-12-18 | 비공개 웹앱 전환 PRD v1.1 첫 회신(`docs/PRD_REPLY_v1.1.md`): 추가 비용 0원 전제로 유료 Render 권고 철회 → 기존 Oracle Always Free VM + Cloudflare Zero Trust 사설 라우트(WARP) + Google OIDC. 공식 문서 확인(Always Free A1 2 OCPU·12GB, 춘천 A1 불가, 유휴 회수 7일 기준, 사설 라우트 영상 제한 미적용, 공개 호스트명 영상 제공 제한, R2 무료 10GB). 자원 확인표·무료 차단 조건 B1~B11·용량(백업 20GB가 실질 상한 → 미디어 12GB 권고)·백업/복구(RPO 24h/RTO 4h)·테스트 결과(API 11/11)·보류 항목 정리. VM·터널·백업·이관은 미실행, 기준 커밋 `da6dcb1` |
 | 2026-12-18 | 운영자 확인·승인 가이드(`docs/OPERATOR_GUIDE_v1.1.md`) 작성: ① Oracle VM 콘솔 확인 경로·읽기 전용 SSH 명령·기록 항목, ② VM 공유·재시작, ③ Cloudflare Zero Trust(카드 요구 시 중단)·WARP 승인, ④ Object Storage 버킷·고객 키, ⑤ 정책 3가지(64MiB·미디어 12GB·HTTP/내부 CA), ⑥ M1 승인·초대 명단·Google OIDC 클라이언트 준비, 회신 템플릿·막혔을 때 안내 |
 | 2026-12-18 | Oracle 콘솔 MFA(이전 휴대폰 SMS) 문제로 운영자 접근 어려움 → **Oracle 외 무료 호스팅 대안 검토**(`docs/HOSTING_ALTERNATIVES_v1.1.md`). 결론: PRD 조건(0원·카드 불요·영속 디스크·Node/SQLite 유지)을 모두 만족하는 무료 대체는 없음(Oracle Always Free가 유일). 대안 A 보유 상시 장비+Cloudflare 사설 라우트, B Alwaysdata Free 초소형 파일럿(1GB/256MB), C 원칙 완화(Northflank Sandbox 카드 필요·월 $20 내, Fly.io 카드 필요·월 $5 내, GCP e2-micro 카드·미국·이그레스 1GB, Render $9.50/월). Render Free(휴면·휴발성)·Koyeb(무료 종료)·HF Spaces(휘발성)·Back4App(볼륨 없음)·Workers(재작성)·OpenShift(30일) 부적합. Oracle은 콘솔 없이도 SSH 되면 사용 가능 → SSH 읽기 전용 점검 승인 요청 |
+| 2026-12-19 | 실용적 결론(현 구조 유지, "어느 서버에 올릴지"만 결정) 수용 → `docs/OPERATOR_GUIDE_v1.1.md`에 §0 재정렬 추가: D1 Oracle SSH 읽기 전용 점검 승인(3 IP·`oci_krxauto`·읽기만), D2 M1 착수 승인(호스팅 무관 로컬 Docker), D3 SSH 실패 시 대안 A/B/C 선택. 경로 1(Oracle SSH 성공)·경로 2(대안) 절차, Oracle 계정 복구 병행, 읽기 전용 명령, 회신 예시 정리 |
 
 ---
 

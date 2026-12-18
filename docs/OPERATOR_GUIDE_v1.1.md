@@ -1,10 +1,10 @@
-# RefPod 운영자 확인·승인 가이드 (PRD v1.1 · 1~6번)
+# RefPod 운영자 확인·승인 가이드 (PRD v1.1 · 0~6번)
 
-- 작성일: 2026-12-18 (KST)
+- 작성일: 2026-12-18 (KST) · **2026-12-19 재정렬(§0 추가)**
 - 대상: RefPod 운영자(계정 소유자)
-- 관련 문서: `docs/PRD_REPLY_v1.1.md` (개발팀 첫 회신)
-- 목적: M1 착수 전에 운영자가 확인·결정해야 할 6가지를 순서대로 진행하고, 아래 **회신 템플릿**으로 결과를 전달
-- 예상 소요: **총 45~60분** (①은 SSH 점검을 승인하면 개발팀이 대신 확인 가능)
+- 관련 문서: `docs/PRD_REPLY_v1.1.md` (개발팀 첫 회신), `docs/HOSTING_ALTERNATIVES_v1.1.md` (호스팅 대안 검토)
+- 목적: **§0의 결정 3가지(D1~D3)를 먼저** 진행하고, 세부 절차가 필요할 때 §①~⑥을 참고
+- 예상 소요: **D1·D2 승인 2분**, 이후 경로에 따라 15~60분
 
 ## 시작 전 원칙 (꼭 지켜 주세요)
 
@@ -13,6 +13,59 @@
 3. **비밀값은 채팅으로 보내지 않습니다.** 비밀번호, SSH 개인키, OAuth Client Secret, Object Storage 고객 키(Secret)는 전달하지 말고 비밀번호 관리자에 보관만 해 주세요. (Client ID·버킷 이름·네임스페이스 같은 비밀 아닌 값만 회신)
 4. **애매하면 멈추고 질문합니다.** "이거 유료인가?" 싶으면 클릭하지 말고 회신에 적어 주세요.
 5. 이 단계에서는 **터널 생성, WARP 설치, 버킷에 파일 업로드, 초대 메일 발송, 데이터 이관**은 하지 않습니다. (M1~M3에서 개발팀과 함께 진행)
+
+---
+
+## 0. 실용적 결론 기준 재정렬 (2026-12-19)
+
+> **전제:** RefPod는 "영속 디스크 + 상시 Node 프로세스"가 있는 곳이면 어디든 **설계 변경 없이 그대로** 올라갑니다. 호스팅을 바꾸는 것이 아니라 "어느 서버에 올릴지"만 정하면 됩니다. 그리고 **Oracle VM은 콘솔 로그인이 막혀도 SSH가 되면 계속 사용 가능**합니다.
+
+### 지금 결정할 것 (3가지)
+
+| # | 결정 | 소요 | 비고 |
+|---|---|---|---|
+| **D1** | **Oracle VM SSH 읽기 전용 점검 승인** — IP 3개(`140.245.77.88`, `146.56.99.242`, `168.107.31.94`), 사용자명 `opc`/`ubuntu` 시도, 키 `oci_krxauto`, **읽기만** | 1분(승인) | 개발팀이 대신 실행. 설치·변경·재시작 없음. SSH가 되면 Oracle을 계속 사용 |
+| **D2** | **M1 착수 승인** — 서버 모드·OIDC·보관함 격리·64MiB 상한·볼륨 표식 구현·시험(로컬 Docker, 호스팅과 무관) | 1분(승인) | 최종 서버가 정해지기 전에도 로컬에서 개발·시험 가능 |
+| **D3** | **D1이 실패할 경우 대안 선택** — A 보유 상시 장비 / B Alwaysdata Free 초소형 파일럿 / C PRD 원칙 완화 | D1 결과 후 | 아래 "경로별" 참고 |
+
+### 경로별 진행
+
+**경로 1 — Oracle SSH 성공 (권장)**
+1. 개발팀이 SSH로 VM의 OS·아키텍처·CPU/RAM·디스크·Docker·실행 중 서비스·cloudflared 유무 확인 → 확인표 작성
+2. Oracle 콘솔 복구는 지원 채팅으로 **병행**(아래 "Oracle 계정 복구"). SSH가 되면 복구를 기다리지 않고 진행
+3. 기존 가이드 중 **③ Cloudflare Zero Trust(무료 50명)·WARP 승인**, **⑤ 정책 3가지(64MiB·미디어 12GB·HTTP/내부 CA)**, **⑥ M1 승인·초대 이메일·Google OIDC 준비**만 진행 (①·②는 SSH 점검으로 대체)
+4. **백업:** 콘솔 복구 전에는 Object Storage 고객 키를 만들 수 없으므로, 복구 후 Object Storage 20GB를 1순위로 하되 그 전까지는 보유 무료 저장소/운영자 장비로 암호화 백업하는 대안을 확인
+5. M2에서 VM에 Docker·`cloudflared` 구성, M3에서 실데이터 이관·초대
+
+**경로 2 — Oracle SSH 실패 → 대안 선택**
+- **A. 보유 상시 장비(NAS·미니PC·라즈베리파이·여분 노트북) + Cloudflare 사설 라우트**
+  - 필요한 정보: 장비 종류/OS, CPU·RAM, 디스크 여유, Docker 가능 여부, 24시간 가동·정전 대책, 업로드 회선 속도, 오프사이트 백업 대상(외장 디스크/보유 무료 저장소)
+  - 이후 절차는 경로 1의 3~5와 동일(서버 위치만 Oracle VM → 보유 장비로 변경)
+- **B. Alwaysdata Free 초소형 파일럿** — SSD 1GB·RAM 256MB·€0. 영상 없이 소량 이미지로 서버 모드 동작만 확인(미디어 약 500MB 이하). 본 운영·영상 라이브러리에는 부적합
+- **C. PRD 원칙 완화(카드/소액 유료)** — 카드 등록 가능 여부와 월 상한(0원 / 월 $5 내 / 월 $10 내 등)을 알려 주시면 후보(Northflank Sandbox·Fly.io·Render Starter+디스크·Hetzner)를 비교해 재회신
+
+### Oracle 계정 복구 (병행, 선택)
+1. OCI 지원 채팅(https://www.oracle.com/cloud/free/ → **Chat Now**) 또는 https://support.oracle.com → "테넌시 관리자 MFA 기기를 분실했고 이전 전화번호로 SMS가 가서 로그인 불가" 설명 → 신원 확인 후 MFA 재설정
+2. 복구 후 즉시: **My profile → Security**에서 모바일 앱(OTP) 등록·기본 지정, 새 번호로 교체, 전 번호 삭제, **Bypass codes 생성·보관**
+3. Oracle Account(oracle.com) 쪽 문제면 https://www.oracle.com/kr/corporate/contact/help.html 의 MFA FAQ + 페이지 내 온라인 채팅
+
+### D1 승인 시 개발팀이 실행할 읽기 전용 명령 (참고)
+```bash
+# 성공할 때까지 opc → ubuntu 순서로 시도, BatchMode(비밀번호 미입력)·타임아웃 8초
+ssh -i ~/.ssh/oci_krxauto -o BatchMode=yes -o ConnectTimeout=8 opc@<IP> '...'
+# 원격 실행(읽기만): hostname; uname -m; nproc; free -h; df -h; lsblk; docker --version; docker ps -a; ss -tlnp; systemctl is-active docker; cloudflared --version
+# 인스턴스 메타데이터(VM 밖으로 나가지 않음): curl -s -H "Authorization: Bearer Oracle" http://169.254.169.254/opc/v2/instance/
+```
+
+### 바로 보낼 회신 예시
+```text
+D1 Oracle SSH 읽기 전용 점검: 승인 (IP 3개 모두 시도, 사용자명 opc/ubuntu, 키 oci_krxauto, 읽기만)
+D2 M1 착수: 승인
+D3 대안(SSH 실패 시): A / B / C / D1 결과 보고 결정
+정책(⑤): "기본값" (64MiB 수용·미디어 12GB 수용·접속 A http 사설IP)
+```
+
+> 아래 §①~⑥은 Oracle 콘솔 확인·Cloudflare·백업·정책·Google OIDC의 **세부 절차 참고용**입니다. §0의 D1·D2를 먼저 보내 주시면 됩니다.
 
 ---
 
